@@ -1,0 +1,341 @@
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -478,7 +478,7 @@
+ OBJS-$(CONFIG_SCALE_D3D11_FILTER)            += vf_scale_d3d11.o scale_eval.o
+ OBJS-$(CONFIG_SCALE_D3D12_FILTER)            += vf_scale_d3d12.o scale_eval.o
+ OBJS-$(CONFIG_SCALE_CUDA_FILTER)             += vf_scale_cuda.o scale_eval.o scale_filters.o \
+-                                                vf_scale_cuda.ptx.o cuda/load_helper.o
++                                                vf_scale_cuda.ptx.o vf_scale_cuda_main.ptx.o cuda/load_helper.o
+ OBJS-$(CONFIG_SCALE_QSV_FILTER)              += vf_vpp_qsv.o
+ OBJS-$(CONFIG_SCALE_VAAPI_FILTER)            += vf_scale_vaapi.o scale_eval.o vaapi_vpp.o
+ OBJS-$(CONFIG_SCALE_VT_FILTER)               += vf_scale_vt.o scale_eval.o
+--- a/libavfilter/vf_scale_cuda.c
++++ b/libavfilter/vf_scale_cuda.c
+@@ -208,6 +208,7 @@
+ 
+     CUcontext   cu_ctx;
+     CUmodule    cu_module;
++    CUmodule    cu_module_full; /* ProtoFlix (0098), loaded when needed */
+     CUfunction  cu_func_fixed;
+     CUfunction  cu_func_fixed_uv;
+     CUfunction  cu_func_out[2];
+@@ -375,6 +376,10 @@
+             CHECK_CU(cu->cuModuleUnload(s->cu_module));
+             s->cu_module = NULL;
+         }
++        if (s->cu_module_full) {
++            CHECK_CU(cu->cuModuleUnload(s->cu_module_full));
++            s->cu_module_full = NULL;
++        }
+ 
+         CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+     }
+@@ -824,6 +829,24 @@
+     return 0;
+ }
+ 
++/* ProtoFlix (0098): a kernel from the main module (vf_scale_cuda_main.cu),
++ * else from the full one, loaded the first time it is needed. */
++static CUresult pf_function(AVFilterContext *ctx, CUfunction *f, const char *name)
++{
++    extern const unsigned char ff_vf_scale_cuda_ptx_data[];
++    extern const unsigned int ff_vf_scale_cuda_ptx_len;
++    CUDAScaleContext *s = ctx->priv;
++    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++
++    if (cu->cuModuleGetFunction(f, s->cu_module, name) == CUDA_SUCCESS)
++        return CUDA_SUCCESS;
++    if (!s->cu_module_full &&
++        ff_cuda_load_module(ctx, s->hwctx, &s->cu_module_full,
++                            ff_vf_scale_cuda_ptx_data, ff_vf_scale_cuda_ptx_len) < 0)
++        return CUDA_ERROR_INVALID_VALUE;
++    return cu->cuModuleGetFunction(f, s->cu_module_full, name);
++}
++
+ static av_cold int cudascale_load_functions(AVFilterContext *ctx)
+ {
+     CUDAScaleContext *s = ctx->priv;
+@@ -839,8 +862,8 @@
+     int fixed_use_linear;
+     int fixed_as_integer;
+ 
+-    extern const unsigned char ff_vf_scale_cuda_ptx_data[];
+-    extern const unsigned int ff_vf_scale_cuda_ptx_len;
++    extern const unsigned char ff_vf_scale_cuda_main_ptx_data[];
++    extern const unsigned int ff_vf_scale_cuda_main_ptx_len;
+ 
+     /* The direct conversion kernels sample 1:1; scaling during conversion
+      * uses the generic filters with interp_algo instead. */
+@@ -876,7 +899,7 @@
+         return ret;
+ 
+     ret = ff_cuda_load_module(ctx, s->hwctx, &s->cu_module,
+-                              ff_vf_scale_cuda_ptx_data, ff_vf_scale_cuda_ptx_len);
++                              ff_vf_scale_cuda_main_ptx_data, ff_vf_scale_cuda_main_ptx_len);
+     if (ret < 0)
+         goto fail;
+ 
+@@ -891,31 +914,27 @@
+         for (int dir = CUDA_SCALE_DIR_X; dir <= CUDA_SCALE_DIR_Y; dir++) {
+             snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s",
+                      infix[dir], in_fmt_name, out_fmt_name);
+-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_out[dir],
+-                                                   s->cu_module, buf));
++            ret = CHECK_CU(pf_function(ctx, &s->cu_func_out[dir], buf));
+             if (ret < 0)
+                 goto unsupported;
+ 
+             snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s_uv",
+                      infix[dir], in_fmt_name, out_fmt_name);
+-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_out_uv[dir],
+-                                                   s->cu_module, buf));
++            ret = CHECK_CU(pf_function(ctx, &s->cu_func_out_uv[dir], buf));
+             if (ret < 0)
+                 goto unsupported;
+         }
+ 
+         snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s", tmp_infix,
+                  in_fmt_name, in_fmt_name);
+-        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tmp,
+-                                               s->cu_module, buf));
++        ret = CHECK_CU(pf_function(ctx, &s->cu_func_tmp, buf));
+         if (ret < 0)
+             goto unsupported;
+ 
+         if (s->in_planes > 1) {
+             snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s_uv", tmp_infix,
+                      in_fmt_name, in_fmt_name);
+-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tmp_uv,
+-                                                   s->cu_module, buf));
++            ret = CHECK_CU(pf_function(ctx, &s->cu_func_tmp_uv, buf));
+             if (ret < 0)
+                 goto unsupported;
+         }
+@@ -925,18 +944,18 @@
+         s->cu_func_fused = s->cu_func_fused_uv = NULL;
+         if (s->fused && s->interp_algo == INTERP_ALGO_LANCZOS && s->in_planes == 2 && s->out_planes == 2) {
+             snprintf(buf, sizeof(buf), "Subsample_Fused_%s_%s", in_fmt_name, out_fmt_name);
+-            if (cu->cuModuleGetFunction(&s->cu_func_fused, s->cu_module, buf) != CUDA_SUCCESS)
++            if (pf_function(ctx, &s->cu_func_fused, buf) != CUDA_SUCCESS)
+                 s->cu_func_fused = NULL;
+             snprintf(buf, sizeof(buf), "Subsample_Fused_%s_%s_uv", in_fmt_name, out_fmt_name);
+-            if (cu->cuModuleGetFunction(&s->cu_func_fused_uv, s->cu_module, buf) != CUDA_SUCCESS)
++            if (pf_function(ctx, &s->cu_func_fused_uv, buf) != CUDA_SUCCESS)
+                 s->cu_func_fused = s->cu_func_fused_uv = NULL;
+         }
+         if (s->tiled && s->interp_algo == INTERP_ALGO_LANCZOS && s->in_planes == 2) {
+             snprintf(buf, sizeof(buf), "Subsample_Tiled_float_h_%s", in_fmt_name);
+-            if (cu->cuModuleGetFunction(&s->cu_func_tiled_tmp, s->cu_module, buf) != CUDA_SUCCESS)
++            if (pf_function(ctx, &s->cu_func_tiled_tmp, buf) != CUDA_SUCCESS)
+                 s->cu_func_tiled_tmp = NULL;
+             snprintf(buf, sizeof(buf), "Subsample_Tiled_float_h_%s_uv", in_fmt_name);
+-            if (cu->cuModuleGetFunction(&s->cu_func_tiled_tmp_uv, s->cu_module, buf) != CUDA_SUCCESS)
++            if (pf_function(ctx, &s->cu_func_tiled_tmp_uv, buf) != CUDA_SUCCESS)
+                 s->cu_func_tiled_tmp = s->cu_func_tiled_tmp_uv = NULL;
+         }
+     } else {
+@@ -945,8 +964,7 @@
+ 
+         snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s", fixed_infix,
+                  in_fmt_name, out_fmt_name);
+-        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_fixed,
+-                                               s->cu_module, buf));
++        ret = CHECK_CU(pf_function(ctx, &s->cu_func_fixed, buf));
+         if (ret < 0)
+             goto unsupported;
+ 
+@@ -955,8 +973,7 @@
+         if (!s->yuv2rgb) {
+             snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s_uv", fixed_infix,
+                      in_fmt_name, out_fmt_name);
+-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_fixed_uv,
+-                                                   s->cu_module, buf));
++            ret = CHECK_CU(pf_function(ctx, &s->cu_func_fixed_uv, buf));
+             if (ret < 0)
+                 goto unsupported;
+         }
+@@ -966,12 +983,12 @@
+         const char *rgb_name = s->yuv2rgb ? out_fmt_name : in_fmt_name;
+ 
+         snprintf(buf, sizeof(buf), "Conv_float_%s_%s", in_fmt_name, out_fmt_name);
+-        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_conv, s->cu_module, buf));
++        ret = CHECK_CU(pf_function(ctx, &s->cu_func_conv, buf));
+         if (ret < 0)
+             goto unsupported;
+ 
+         snprintf(buf, sizeof(buf), "Subsample_Generic_float_h_%s_%s", rgb_name, rgb_name);
+-        ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tmp, s->cu_module, buf));
++        ret = CHECK_CU(pf_function(ctx, &s->cu_func_tmp, buf));
+         if (ret < 0)
+             goto unsupported;
+ 
+@@ -981,19 +998,18 @@
+             for (int dir = CUDA_SCALE_DIR_X; dir <= CUDA_SCALE_DIR_Y; dir++) {
+                 snprintf(buf, sizeof(buf), "Subsample_%s_%s_%s",
+                          infix[dir], rgb_name, rgb_name);
+-                ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_out[dir],
+-                                                       s->cu_module, buf));
++                ret = CHECK_CU(pf_function(ctx, &s->cu_func_out[dir], buf));
+                 if (ret < 0)
+                     goto unsupported;
+             }
+         } else {
+             snprintf(buf, sizeof(buf), "Conv_float_%s_%s_uv", in_fmt_name, out_fmt_name);
+-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_conv_uv, s->cu_module, buf));
++            ret = CHECK_CU(pf_function(ctx, &s->cu_func_conv_uv, buf));
+             if (ret < 0)
+                 goto unsupported;
+ 
+             snprintf(buf, sizeof(buf), "Subsample_Generic_float_v_%s_%s", rgb_name, rgb_name);
+-            ret = CHECK_CU(cu->cuModuleGetFunction(&s->cu_func_tmp_v, s->cu_module, buf));
++            ret = CHECK_CU(pf_function(ctx, &s->cu_func_tmp_v, buf));
+             if (ret < 0)
+                 goto unsupported;
+         }
+--- a/libavfilter/vf_scale_cuda.cu
++++ b/libavfilter/vf_scale_cuda.cu
+@@ -1940,6 +1940,7 @@
+     NEAREST_KERNEL_RAW(rgba_ ## C)  \
+     NEAREST_KERNEL_RAW(bgra_ ## C)  \
+ 
++#ifndef PF_SCALE_CUDA_MAIN
+ NEAREST_KERNELS(planar8)
+ NEAREST_KERNELS(planar10)
+ NEAREST_KERNELS(planar16)
+@@ -1951,6 +1952,12 @@
+ NEAREST_KERNELS_RGB(bgr0)
+ NEAREST_KERNELS_RGB(rgba)
+ NEAREST_KERNELS_RGB(bgra)
++#else
++NEAREST_KERNEL_RAW(semiplanar8_semiplanar8)
++NEAREST_KERNEL_RAW(semiplanar8_semiplanar10)
++NEAREST_KERNEL_RAW(semiplanar10_semiplanar8)
++NEAREST_KERNEL_RAW(semiplanar10_semiplanar10)
++#endif
+ 
+ #define BILINEAR_KERNEL(C, S) \
+     __global__ void Subsample_Bilinear_##C##S(                      \
+@@ -1980,6 +1987,7 @@
+     BILINEAR_KERNEL_RAW(rgba_ ## C) \
+     BILINEAR_KERNEL_RAW(bgra_ ## C)
+ 
++#ifndef PF_SCALE_CUDA_MAIN
+ BILINEAR_KERNELS(planar8)
+ BILINEAR_KERNELS(planar10)
+ BILINEAR_KERNELS(planar16)
+@@ -1991,6 +1999,12 @@
+ BILINEAR_KERNELS_RGB(bgr0)
+ BILINEAR_KERNELS_RGB(rgba)
+ BILINEAR_KERNELS_RGB(bgra)
++#else
++BILINEAR_KERNEL_RAW(semiplanar8_semiplanar8)
++BILINEAR_KERNEL_RAW(semiplanar8_semiplanar10)
++BILINEAR_KERNEL_RAW(semiplanar10_semiplanar8)
++BILINEAR_KERNEL_RAW(semiplanar10_semiplanar10)
++#endif
+ 
+ #define BICUBIC_KERNEL(C, S) \
+     __global__ void Subsample_Bicubic_##C##S(                                        \
+@@ -2020,6 +2034,7 @@
+     BICUBIC_KERNEL_RAW(rgba_ ## C)  \
+     BICUBIC_KERNEL_RAW(bgra_ ## C)
+ 
++#ifndef PF_SCALE_CUDA_MAIN
+ BICUBIC_KERNELS(planar8)
+ BICUBIC_KERNELS(planar10)
+ BICUBIC_KERNELS(planar16)
+@@ -2031,6 +2046,12 @@
+ BICUBIC_KERNELS_RGB(bgr0)
+ BICUBIC_KERNELS_RGB(rgba)
+ BICUBIC_KERNELS_RGB(bgra)
++#else
++BICUBIC_KERNEL_RAW(semiplanar8_semiplanar8)
++BICUBIC_KERNEL_RAW(semiplanar8_semiplanar10)
++BICUBIC_KERNEL_RAW(semiplanar10_semiplanar8)
++BICUBIC_KERNEL_RAW(semiplanar10_semiplanar10)
++#endif
+ 
+ #define LANCZOS_KERNEL(C, S) \
+     __global__ void Subsample_Lanczos_##C##S(                                        \
+@@ -2060,6 +2081,7 @@
+     LANCZOS_KERNEL_RAW(rgba_ ## C)  \
+     LANCZOS_KERNEL_RAW(bgra_ ## C)
+ 
++#ifndef PF_SCALE_CUDA_MAIN
+ LANCZOS_KERNELS(planar8)
+ LANCZOS_KERNELS(planar10)
+ LANCZOS_KERNELS(planar16)
+@@ -2071,6 +2093,12 @@
+ LANCZOS_KERNELS_RGB(bgr0)
+ LANCZOS_KERNELS_RGB(rgba)
+ LANCZOS_KERNELS_RGB(bgra)
++#else
++LANCZOS_KERNEL_RAW(semiplanar8_semiplanar8)
++LANCZOS_KERNEL_RAW(semiplanar8_semiplanar10)
++LANCZOS_KERNEL_RAW(semiplanar10_semiplanar8)
++LANCZOS_KERNEL_RAW(semiplanar10_semiplanar10)
++#endif
+ 
+ #define GENERIC_KERNEL(D, DIR, C, S) \
+     __global__ void Subsample_Generic_##D##_##C##S(                     \
+@@ -2102,6 +2130,7 @@
+     GENERIC_KERNEL_RAW(rgba_ ## C)  \
+     GENERIC_KERNEL_RAW(bgra_ ## C)
+ 
++#ifndef PF_SCALE_CUDA_MAIN
+ GENERIC_KERNELS(planar8)
+ GENERIC_KERNELS(planar10)
+ GENERIC_KERNELS(planar16)
+@@ -2113,6 +2142,12 @@
+ GENERIC_KERNELS_RGB(bgr0)
+ GENERIC_KERNELS_RGB(rgba)
+ GENERIC_KERNELS_RGB(bgra)
++#else
++GENERIC_KERNEL_RAW(semiplanar8_semiplanar8)
++GENERIC_KERNEL_RAW(semiplanar8_semiplanar10)
++GENERIC_KERNEL_RAW(semiplanar10_semiplanar8)
++GENERIC_KERNEL_RAW(semiplanar10_semiplanar10)
++#endif
+ 
+ #define GENERIC_FLOAT_KERNEL_Y(C, T, F)                                \
+     __global__ void Subsample_Generic_float_h_##C##_##C(               \
+@@ -2173,11 +2208,14 @@
+     GENERIC_FLOAT_KERNEL_Y(C, T, float)       \
+     GENERIC_FLOAT_KERNEL_UV_SEMI(C, TUV, float2)
+ 
++#ifndef PF_SCALE_CUDA_MAIN
+ GENERIC_FLOAT_KERNEL_PLANAR(planar8,  uchar)
+ GENERIC_FLOAT_KERNEL_PLANAR(planar10, ushort)
+ GENERIC_FLOAT_KERNEL_PLANAR(planar16, ushort)
++#endif
+ GENERIC_FLOAT_KERNEL_SEMI(semiplanar8,  uchar,  uchar2)
+ GENERIC_FLOAT_KERNEL_SEMI(semiplanar10, ushort, ushort2)
++#ifndef PF_SCALE_CUDA_MAIN
+ GENERIC_FLOAT_KERNEL_SEMI(semiplanar16, ushort, ushort2)
+ GENERIC_FLOAT_KERNEL_Y(rgb0, uchar4, float4)
+ GENERIC_FLOAT_KERNEL_Y(bgr0, uchar4, float4)
+@@ -2390,6 +2428,7 @@
+ CONV_FLOAT_FROM_RGB(rgba, 1)
+ CONV_FLOAT_FROM_RGB(bgr0, 2)
+ CONV_FLOAT_FROM_RGB(rgb0, 3)
++#endif /* !PF_SCALE_CUDA_MAIN */
+ 
+ /* ProtoFlix (0095): the horizontal pass in tiles, NV12 and P010. */
+ #define PF_TILED_FLOAT_H(C)                                                   \
+--- a/libavfilter/vf_scale_cuda_main.cu
++++ b/libavfilter/vf_scale_cuda_main.cu
+@@ -0,0 +1,14 @@
++/*
++ * ProtoFlix (0098): the kernels of scale_cuda that ProtoFlix runs, alone in
++ * a module of their own: NV12 and P010 in and out (NVDEC's pictures of 4:2:0
++ * films, the encoders' input), every interpolation, the tiled and fused
++ * Lanczos passes. The driver compiles a module's PTX whole the first time a
++ * process loads it: the full module, 3.7 MB of PTX, took 15 s on a GTX 1080
++ * under Windows, where the server's engines find no cache. The other kernels
++ * stay in vf_scale_cuda.cu's module, loaded only for a format this one lacks.
++ *
++ * This file is part of FFmpeg, under its licence (LGPL 2.1 or later).
++ */
++
++#define PF_SCALE_CUDA_MAIN 1
++#include "vf_scale_cuda.cu"

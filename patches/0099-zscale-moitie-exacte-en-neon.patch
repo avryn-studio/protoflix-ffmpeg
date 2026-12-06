@@ -1,0 +1,185 @@
+--- a/libavfilter/vf_zscale.c
++++ b/libavfilter/vf_zscale.c
+@@ -1116,6 +1116,122 @@
+ }
+ #endif
+ 
++#if ARCH_AARCH64 && defined(__GNUC__)
++#include <arm_neon.h>
++
++/* NEON (any aarch64): the same sums as half_rows_c and half_cols_c, in 32-bit
++ * lanes (vmlal), rounded and saturated as they are (vqrshrn, vqmovn): the same
++ * picture as the C and x86 code, to the bit. Eight columns of rows a step, two
++ * output rows at a time from their ten input rows, as half_rows2_avx2. */
++static av_always_inline int16x8_t half_load_neon(const uint8_t *p, const int bytes)
++{
++    if (bytes == 1)
++        return vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p)));
++    return vld1q_s16((const int16_t *)p);
++}
++
++static av_always_inline void half_rows2_neon_t(const uint8_t *const *src, int16_t *t0, int16_t *t1, int win,
++                                               const int16_t *vt, const int n, const int bytes)
++{
++    /* frac: 4 for 10 bits, 6 for 8 bits (HalfData), so sh = 14 - frac. */
++    int16x8_t tq[HALF_TAPS];
++    const uint8_t *s[HALF_TAPS + 2];
++    int x = 0;
++    memcpy(s, src, sizeof(s));
++    for (int k = 0; k < HALF_TAPS; k++)
++        tq[k] = vdupq_n_s16(vt[k]);
++    for (; x + 8 <= win; x += 8) {
++        int32x4_t lo0 = vdupq_n_s32(0), hi0 = vdupq_n_s32(0), lo1 = vdupq_n_s32(0), hi1 = vdupq_n_s32(0);
++        __builtin_prefetch(s[HALF_TAPS - 2 + 2 * (n - 1)] + (x + 256) * bytes);
++        __builtin_prefetch(s[HALF_TAPS - 1 + 2 * (n - 1)] + (x + 256) * bytes);
++        for (int k = 0; k < HALF_TAPS + 2 * (n - 1); k++) {
++            const int16x8_t a = half_load_neon(s[k] + x * bytes, bytes);
++            if (k < HALF_TAPS) {
++                lo0 = vmlal_s16(lo0, vget_low_s16(a), vget_low_s16(tq[k]));
++                hi0 = vmlal_high_s16(hi0, a, tq[k]);
++            }
++            if (n == 2 && k >= 2) {
++                lo1 = vmlal_s16(lo1, vget_low_s16(a), vget_low_s16(tq[k - 2]));
++                hi1 = vmlal_high_s16(hi1, a, tq[k - 2]);
++            }
++        }
++        if (bytes == 1) {
++            vst1q_s16(t0 + x, vcombine_s16(vqrshrn_n_s32(lo0, 8), vqrshrn_n_s32(hi0, 8)));
++            if (n == 2)
++                vst1q_s16(t1 + x, vcombine_s16(vqrshrn_n_s32(lo1, 8), vqrshrn_n_s32(hi1, 8)));
++        } else {
++            vst1q_s16(t0 + x, vcombine_s16(vqrshrn_n_s32(lo0, 10), vqrshrn_n_s32(hi0, 10)));
++            if (n == 2)
++                vst1q_s16(t1 + x, vcombine_s16(vqrshrn_n_s32(lo1, 10), vqrshrn_n_s32(hi1, 10)));
++        }
++    }
++    if (x < win) {
++        HalfRows r = { .win = win - x, .vt = vt };
++        for (int j = 0; j < n; j++) {
++            for (int k = 0; k < HALF_TAPS; k++)
++                r.src[k] = s[k + 2 * j] + x * bytes;
++            r.tmp = (j ? t1 : t0) + x;
++            half_rows_c(&r, bytes, bytes == 1 ? 6 : 4);
++        }
++    }
++}
++
++static void half_rows2_neon(const uint8_t *const *src, int16_t *t0, int16_t *t1, int win,
++                            const int16_t *vt, int n, int bytes)
++{
++    if (bytes == 1) {
++        if (n == 2)
++            half_rows2_neon_t(src, t0, t1, win, vt, 2, 1);
++        else
++            half_rows2_neon_t(src, t0, t1, win, vt, 1, 1);
++    } else {
++        if (n == 2)
++            half_rows2_neon_t(src, t0, t1, win, vt, 2, 2);
++        else
++            half_rows2_neon_t(src, t0, t1, win, vt, 1, 2);
++    }
++}
++
++/* Columns: the even and odd taps of eight outputs from one de-interleaving
++ * load (vld2) each, four loads for the eight taps. */
++static av_always_inline void half_cols_neon_t(const HalfRows *r, const int bytes, int maxval)
++{
++    const int16x8_t vmax = vdupq_n_s16(maxval);
++    int16x8_t tq[HALF_TAPS];
++    int x = 0;
++    for (int k = 0; k < HALF_TAPS; k++)
++        tq[k] = vdupq_n_s16(r->ht[k]);
++    for (; x + 8 <= r->wout; x += 8) {
++        int32x4_t lo = vdupq_n_s32(0), hi = vdupq_n_s32(0);
++        for (int k = 0; k < 4; k++) {
++            const int16x8x2_t p = vld2q_s16(r->tmp + 2 * x - 3 + 2 * k);
++            lo = vmlal_s16(lo, vget_low_s16(p.val[0]), vget_low_s16(tq[2 * k]));
++            hi = vmlal_high_s16(hi, p.val[0], tq[2 * k]);
++            lo = vmlal_s16(lo, vget_low_s16(p.val[1]), vget_low_s16(tq[2 * k + 1]));
++            hi = vmlal_high_s16(hi, p.val[1], tq[2 * k + 1]);
++        }
++        if (bytes == 1) {
++            /* sh = 20: rounded, saturated to 16 bits as packs, then to bytes. */
++            const int16x8_t o = vcombine_s16(vqmovn_s32(vrshrq_n_s32(lo, 20)), vqmovn_s32(vrshrq_n_s32(hi, 20)));
++            vst1_u8(r->dst + x, vqmovun_s16(o));
++        } else {
++            int16x8_t o = vcombine_s16(vqmovn_s32(vrshrq_n_s32(lo, 18)), vqmovn_s32(vrshrq_n_s32(hi, 18)));
++            o = vminq_s16(vmaxq_s16(o, vdupq_n_s16(0)), vmax);
++            vst1q_s16((int16_t *)(r->dst + 2 * x), o);
++        }
++    }
++    half_cols_c(r, bytes, bytes == 1 ? 6 : 4, maxval, x);
++}
++
++static void half_cols_neon(const HalfRows *r, int bytes, int maxval)
++{
++    if (bytes == 1)
++        half_cols_neon_t(r, 1, maxval);
++    else
++        half_cols_neon_t(r, 2, maxval);
++}
++#endif
++
+ typedef struct HalfData {
+     AVFrame *in, *out;
+     int bytes, frac, maxval;
+@@ -1131,6 +1247,8 @@
+                         (int16_t *)s->half_row[job] + 3 * HALF_PAD + in->width };
+ #if ARCH_X86 && defined(__GNUC__)
+     const int avx2 = !!(av_get_cpu_flags() & AV_CPU_FLAG_AVX2);
++#elif ARCH_AARCH64 && defined(__GNUC__)
++    const int neon = !!(av_get_cpu_flags() & AV_CPU_FLAG_NEON);
+ #endif
+ 
+     for (int p = 0; p < 3; p++) {
+@@ -1150,6 +1268,10 @@
+             const int pair = n == 2 && avx2;
+             if (pair)
+                 half_rows2_avx2(src, tmp[0], tmp[1], win, r.vt, d->bytes, d->frac);
++#elif ARCH_AARCH64 && defined(__GNUC__)
++            const int pair = neon;
++            if (pair)
++                half_rows2_neon(src, tmp[0], tmp[1], win, r.vt, n, d->bytes);
+ #endif
+             for (int j = 0; j < n; j++) {
+                 int16_t *t = tmp[j];
+@@ -1163,6 +1285,11 @@
+                     else
+                         half_rows_sse2(&r, d->bytes, d->frac);
+                 }
++#elif ARCH_AARCH64 && defined(__GNUC__)
++                if (!pair) {
++                    memcpy(r.src, src + 2 * j, sizeof(r.src));
++                    half_rows_c(&r, d->bytes, d->frac);
++                }
+ #else
+                 memcpy(r.src, src + 2 * j, sizeof(r.src));
+                 half_rows_c(&r, d->bytes, d->frac);
+@@ -1177,6 +1304,11 @@
+                     half_cols_avx2(&r, d->bytes, d->frac, d->maxval);
+                 else
+                     half_cols_sse2(&r, d->bytes, d->frac, d->maxval);
++#elif ARCH_AARCH64 && defined(__GNUC__)
++                if (neon)
++                    half_cols_neon(&r, d->bytes, d->maxval);
++                else
++                    half_cols_c(&r, d->bytes, d->frac, d->maxval, 0);
+ #else
+                 half_cols_c(&r, d->bytes, d->frac, d->maxval, 0);
+ #endif
+@@ -1187,12 +1319,13 @@
+ }
+ 
+ /* The half path applies: a plain halving, nothing else asked of zimg. On x86
+- * only, where it was measured; elsewhere zimg keeps its own vector code. */
++ * and aarch64 (NEON), where it was measured; elsewhere zimg keeps its own
++ * vector code. */
+ static int half_applies(const ZScaleContext *s, const AVFrame *in, const AVFrame *out,
+                         const AVPixFmtDescriptor *desc, const AVPixFmtDescriptor *odesc)
+ {
+     const zimg_image_format *a = &s->src_format, *b = &s->dst_format;
+-    if (!ARCH_X86 || !s->half || desc != odesc)
++    if (!(ARCH_X86 || ARCH_AARCH64) || !s->half || desc != odesc)
+         return 0;
+     if (in->format != AV_PIX_FMT_YUV420P && in->format != AV_PIX_FMT_YUV420P10)
+         return 0;

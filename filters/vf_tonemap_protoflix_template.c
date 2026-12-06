@@ -10,7 +10,11 @@
  *   JOIN(a, b)            two VHALF, end to end
  *   FUNC(name), TARGET, GATHER1(table, i), GATHER3(table, i, j, k, &x, &y,
  *   &z), DIV(a, b), MINF(a, b), MAXF(a, b), PUTN(dst, vi), and optionally
- *   OETF_CALC(v), the gamma computed instead of read from the table.
+ *   OETF_CALC(v), the gamma computed instead of read from the table, and
+ *   U16TOF(v), a VU16 to a VF where the compiler's conversion is poor;
+ *   CURVE(s) and SPLIT_CURVE, curve=bt2390 as a path of its own; HABLE_K(s,
+ *   R, G, B), the Hable factor; EVENJOIN(a, b), the even lanes of a then b;
+ *   CI, CI_LOAD(dst, p), CI_TOF(v), the chroma's integer sums.
  *
  * This file is part of FFmpeg.
  *
@@ -28,6 +32,28 @@
  * License along with FFmpeg; if not, write to the Free Software
  * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
  */
+
+/* uint16 lanes to floats; exact either way. */
+#ifndef U16TOF
+#define U16TOF(v) __builtin_convertvector(v, VF)
+#endif
+/* The chroma's integer sums (chroma=1): uint16 lanes by default. Wider
+ * lanes must give the same: CI_TOF takes them modulo 2^16 (10-bit codes sum
+ * to 8184 at most; codes out of the 10 bits wrap, as in uint16). */
+#ifndef CI
+#define CI VU16
+#define CI_LOAD(dst, p) memcpy(&(dst), p, sizeof(dst))
+#define CI_TOF(v) U16TOF(v)
+#endif
+
+/* curve=bt2390, read where it chooses the path; SPLIT_CURVE 1: built as a
+ * path of its own (MODE_PQC), and CURVE(s) tells it by the mode. */
+#ifndef CURVE
+#define CURVE(s) ((s)->curve)
+#endif
+#ifndef SPLIT_CURVE
+#define SPLIT_CURVE 0
+#endif
 
 TARGET static av_always_inline VF FUNC(tmax)(VF a, VF b)
 {
@@ -123,7 +149,9 @@ TARGET static av_always_inline void FUNC(dovi)(const TonemapProtoFlixContext *s,
 TARGET static av_always_inline void FUNC(map)(const TonemapProtoFlixContext *s, VF y, VF cb, VF cr,
                                               VF *ro, VF *go, VF *bo, const int mode)
 {
+#ifndef HABLE_K
     const VF tiny = (VF){ 0 } + 1e-6f;
+#endif
     VF r, g, b;
     VI mi = { 0 };
     /* BT.2020 non-constant luminance, to R'G'B', then linear light: the
@@ -153,7 +181,7 @@ TARGET static av_always_inline void FUNC(map)(const TonemapProtoFlixContext *s, 
         const VI ri = FUNC(pq_index)(y + 1.4746f * cr), gi = FUNC(pq_index)(y - 0.164553f * cb - 0.571353f * cr),
                  bi = FUNC(pq_index)(y + 1.8814f * cb);
         GATHER3(s->pq, ri, gi, bi, &r, &g, &b);
-        if (s->curve) {
+        if (CURVE(s)) {
             const VI rg = (VI)(ri > gi);
             mi = (ri & rg) | (gi & ~rg);
             const VI mb = (VI)(mi > bi);
@@ -165,10 +193,17 @@ TARGET static av_always_inline void FUNC(map)(const TonemapProtoFlixContext *s, 
     VF G = -0.124550f * r + 1.132900f * g - 0.008349f * b;
     VF B = -0.018151f * r - 0.100579f * g + 1.118730f * b;
     VF k;
+#if SPLIT_CURVE
+    if (mode != MODE_HLG && mode != MODE_DOVI && CURVE(s)) {
+#else
     if (mode == MODE_PQ && s->curve) {
+#endif
         /* BT.2390, by the strongest BT.2020 channel's PQ code (gain). */
         k = GATHER1(s->gain, mi);
     } else {
+#ifdef HABLE_K
+        k = HABLE_K(s, R, G, B);
+#else
         VF sig = FUNC(tmax)(FUNC(tmax)(R, G), FUNC(tmax)(B, tiny));
         /* hable(sig) / white / sig, in one division: cheaper than a lookup, whose
          * lanes must be taken out of the register and put back one by one. */
@@ -176,6 +211,7 @@ TARGET static av_always_inline void FUNC(map)(const TonemapProtoFlixContext *s, 
         VF num = sig * (a * sig + c * b_) + d * e;
         VF den = sig * (a * sig + b_) + d * f;
         k = DIV(num - (e / f) * den, den * s->white * sig);
+#endif
     }
     /* Out of BT.709's gamut, each channel is clipped. Desaturating toward
      * the luminance instead was worse in dE ITP wherever colours left the
@@ -235,11 +271,11 @@ TARGET static av_always_inline void FUNC(block)(const TonemapProtoFlixContext *s
     const float ys = 1.0f / 876, cs = 1.0f / 896;
     VU16 a, b, cu, cv;
     memcpy(&a, l0, sizeof(a));       memcpy(&b, l0 + LANES, sizeof(b));
-    VF y0lo = (__builtin_convertvector(a, VF) - 64) * ys, y0hi = (__builtin_convertvector(b, VF) - 64) * ys;
+    VF y0lo = (U16TOF(a) - 64) * ys, y0hi = (U16TOF(b) - 64) * ys;
     memcpy(&a, l1, sizeof(a));       memcpy(&b, l1 + LANES, sizeof(b));
-    VF y1lo = (__builtin_convertvector(a, VF) - 64) * ys, y1hi = (__builtin_convertvector(b, VF) - 64) * ys;
+    VF y1lo = (U16TOF(a) - 64) * ys, y1hi = (U16TOF(b) - 64) * ys;
     memcpy(&cu, uc, sizeof(cu));     memcpy(&cv, vc, sizeof(cv));
-    VF cb = (__builtin_convertvector(cu, VF) - 512) * cs, cr = (__builtin_convertvector(cv, VF) - 512) * cs;
+    VF cb = (U16TOF(cu) - 512) * cs, cr = (U16TOF(cv) - 512) * cs;
     /* Each row's chroma: [0] the upper row's, [1] the lower's. */
     VF cblo[2], cbhi[2], crlo[2], crhi[2];
     if (s->chroma) {
@@ -251,20 +287,20 @@ TARGET static av_always_inline void FUNC(block)(const TonemapProtoFlixContext *s
         /* In 16-bit integers first, then one conversion each: the row's
          * blend 3 * own + neighbour (at most 4092), and the even and odd
          * pixels' sums (at most 8184), exact; scaled after. */
-        VU16 cu0, cu1, cv0, cv1;
-        memcpy(&cu0, uc, sizeof(cu0)); memcpy(&cu1, uc + 1, sizeof(cu1));
-        memcpy(&cv0, vc, sizeof(cv0)); memcpy(&cv1, vc + 1, sizeof(cv1));
+        CI cu0, cu1, cv0, cv1;
+        CI_LOAD(cu0, uc); CI_LOAD(cu1, uc + 1);
+        CI_LOAD(cv0, vc); CI_LOAD(cv1, vc + 1);
         for (int r = 0; r < 2; r++) {
             const uint16_t *nu = r ? ucn : ucp, *nv = r ? vcn : vcp;
-            VU16 a, b;
-            memcpy(&a, nu, sizeof(a)); memcpy(&b, nu + 1, sizeof(b));
-            VU16 su = 3 * cu0 + a, sun = 3 * cu1 + b;
-            memcpy(&a, nv, sizeof(a)); memcpy(&b, nv + 1, sizeof(b));
-            VU16 sv = 3 * cv0 + a, svn = 3 * cv1 + b;
-            VF eb = (__builtin_convertvector(su, VF) - 2048) * (0.25f * cs);
-            VF mb = (__builtin_convertvector(su + sun, VF) - 4096) * (0.125f * cs);
-            VF er = (__builtin_convertvector(sv, VF) - 2048) * (0.25f * cs);
-            VF mr = (__builtin_convertvector(sv + svn, VF) - 4096) * (0.125f * cs);
+            CI a, b;
+            CI_LOAD(a, nu); CI_LOAD(b, nu + 1);
+            CI su = 3 * cu0 + a, sun = 3 * cu1 + b;
+            CI_LOAD(a, nv); CI_LOAD(b, nv + 1);
+            CI sv = 3 * cv0 + a, svn = 3 * cv1 + b;
+            VF eb = (CI_TOF(su) - 2048) * (0.25f * cs);
+            VF mb = (CI_TOF(su + sun) - 4096) * (0.125f * cs);
+            VF er = (CI_TOF(sv) - 2048) * (0.25f * cs);
+            VF mr = (CI_TOF(sv + svn) - 4096) * (0.125f * cs);
             cblo[r] = INTERLO(eb, mb); cbhi[r] = INTERHI(eb, mb);
             crlo[r] = INTERLO(er, mr); crhi[r] = INTERHI(er, mr);
         }
@@ -291,6 +327,21 @@ TARGET static av_always_inline void FUNC(block)(const TonemapProtoFlixContext *s
     FUNC(put_luma)(o1, c[0][1], c[1][1], c[2][1], d1);
     FUNC(put_luma)(o0 + LANES, c[0][2], c[1][2], c[2][2], d0 ? d0 + LANES : NULL);
     FUNC(put_luma)(o1 + LANES, c[0][3], c[1][3], c[2][3], d1 ? d1 + LANES : NULL);
+#ifdef EVENJOIN
+    VF mr, mg, mb;
+    if (s->chroma) {
+        /* As below, the even lanes of both halves taken in one shuffle. */
+        mr = 0.25f * (2 * EVENJOIN(c[0][0] + c[0][1], c[0][2] + c[0][3]));
+        mg = 0.25f * (2 * EVENJOIN(c[1][0] + c[1][1], c[1][2] + c[1][3]));
+        mb = 0.25f * (2 * EVENJOIN(c[2][0] + c[2][1], c[2][2] + c[2][3]));
+    } else {
+        sr[0] = FUNC(pairs)(c[0][0] + c[0][1]); sg[0] = FUNC(pairs)(c[1][0] + c[1][1]); sb[0] = FUNC(pairs)(c[2][0] + c[2][1]);
+        sr[1] = FUNC(pairs)(c[0][2] + c[0][3]); sg[1] = FUNC(pairs)(c[1][2] + c[1][3]); sb[1] = FUNC(pairs)(c[2][2] + c[2][3]);
+        mr = 0.25f * JOIN(sr[0], sr[1]);
+        mg = 0.25f * JOIN(sg[0], sg[1]);
+        mb = 0.25f * JOIN(sb[0], sb[1]);
+    }
+#else
     if (s->chroma) {
         /* Sited left: the even pixel's colour, averaged over the two rows
          * (half the 2x2 box, times 2 so that the 0.25 below still holds).
@@ -306,6 +357,7 @@ TARGET static av_always_inline void FUNC(block)(const TonemapProtoFlixContext *s
     VF mr = 0.25f * JOIN(sr[0], sr[1]);
     VF mg = 0.25f * JOIN(sg[0], sg[1]);
     VF mb = 0.25f * JOIN(sb[0], sb[1]);
+#endif
     VF yl = 0.2126f * mr + 0.7152f * mg + 0.0722f * mb;
     VF ub, vr;
     if (du) {
@@ -485,6 +537,8 @@ TARGET static void FUNC(tonemap_rows)(const TonemapProtoFlixContext *s, const AV
         FUNC(rows)(s, in, out, cy, MODE_DOVI);
     else if (s->is_hlg)
         FUNC(rows)(s, in, out, cy, MODE_HLG);
+    else if (SPLIT_CURVE && s->curve)
+        FUNC(rows)(s, in, out, cy, MODE_PQC);
     else
         FUNC(rows)(s, in, out, cy, MODE_PQ);
 }
@@ -492,3 +546,11 @@ TARGET static void FUNC(tonemap_rows)(const TonemapProtoFlixContext *s, const AV
 #undef U16EVEN
 #undef U16ODD
 #undef UVPAIRS
+#undef U16TOF
+#undef CI
+#undef CI_LOAD
+#undef CI_TOF
+#undef CURVE
+#undef SPLIT_CURVE
+#undef HABLE_K
+#undef EVENJOIN

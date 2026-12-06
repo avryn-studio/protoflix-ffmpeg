@@ -208,14 +208,23 @@ FWD(nmr_trellis_fwd_vec4, vf4, vi4, vb4, 4, MIN4, 0, 1, 2, 3)
 
 #if ARCH_X86
 
+/* clang ignores GCC's target pragma: its own form gives the same functions. */
+#ifdef __clang__
+#pragma clang attribute push (__attribute__((target("avx2"))), apply_to = function)
+#else
 #pragma GCC push_options
 #pragma GCC target("avx2")
+#endif
 typedef float vf8 __attribute__((vector_size(32)));
 typedef int32_t vi8 __attribute__((vector_size(32)));
 typedef uint8_t vb8 __attribute__((vector_size(8)));
 TRELLIS(nmr_trellis_step_avx2, vf8, vi8, 8, 0, 1, 2, 3, 4, 5, 6, 7)
 FWD(nmr_trellis_fwd_avx2, vf8, vi8, vb8, 8, _mm256_min_ps, 0, 1, 2, 3, 4, 5, 6, 7)
+#ifdef __clang__
+#pragma clang attribute pop
+#else
 #pragma GCC pop_options
+#endif
 #endif /* ARCH_X86 */
 
 #endif
