@@ -1,0 +1,170 @@
+diff -uN a/fftools/ffmpeg_demux.c b/fftools/ffmpeg_demux.c
+--- a/fftools/ffmpeg_demux.c	2026-11-13 13:09:44.651047900 +0100
++++ b/fftools/ffmpeg_demux.c	2026-11-13 13:09:44.723751300 +0100
+@@ -22,6 +22,7 @@
+ #include "ffmpeg.h"
+ #include "ffmpeg_sched.h"
+ #include "ffmpeg_utils.h"
++#include "protoflix_preroll.h"
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/avstring.h"
+@@ -505,6 +506,31 @@
+     return 0;
+ }
+ 
++/*
++ * ProtoFlix: a packet the decoder need not see, while seeking precisely
++ * (-ss before -i). The demuxer starts at the keyframe before the target and
++ * every frame up to it is decoded then thrown away; in films with a keyframe
++ * every 10 or 30 s, that is most of the wait after a seek. Pictures no other
++ * picture refers to are not needed to decode the ones after: they are left
++ * out before the decoder, so that every decoder gains, the hardware ones that
++ * read no slice header too (V4L2, the Pixel's MFC). The reading of the NAL
++ * units is in protoflix_preroll.h.
++ */
++static int preroll_droppable(const Demuxer *d, const DemuxStream *ds, const AVPacket *pkt)
++{
++    const InputFile *f = &d->f;
++    const AVCodecParameters *par = ds->ist.par;
++
++    if (!d->accurate_seek || copy_ts || f->start_time == AV_NOPTS_VALUE ||
++        par->codec_type != AVMEDIA_TYPE_VIDEO || !ds->decoding_needed || ds->streamcopy_needed ||
++        pkt->pts == AV_NOPTS_VALUE || pkt->pts >= 0 || (pkt->flags & AV_PKT_FLAG_KEY) || !pkt->size)
++        return 0;
++    if (par->codec_id != AV_CODEC_ID_H264 && par->codec_id != AV_CODEC_ID_HEVC)
++        return 0;
++    return protoflix_preroll_nonref(par->codec_id == AV_CODEC_ID_H264, par->extradata, par->extradata_size,
++                                    pkt->data, pkt->size);
++}
++
+ static void readrate_sleep(Demuxer *d)
+ {
+     InputFile *f = &d->f;
+@@ -830,6 +856,11 @@
+         if (d->readrate)
+             readrate_sleep(d);
+ 
++        if (preroll_droppable(d, ds, dt.pkt_demux)) {
++            av_packet_unref(dt.pkt_demux);
++            continue;
++        }
++
+         ret = demux_send(d, &dt, ds, dt.pkt_demux, send_flags);
+         if (ret < 0)
+             break;
+diff -uN a/fftools/protoflix_preroll.h b/fftools/protoflix_preroll.h
+--- a/fftools/protoflix_preroll.h	1970-01-01 01:00:00.000000000 +0100
++++ b/fftools/protoflix_preroll.h	2026-11-13 13:09:44.760879900 +0100
+@@ -0,0 +1,111 @@
++/*
++ * ProtoFlix: whether a video packet holds only pictures no other picture
++ * refers to, read from its NAL units (patch 0015, ffmpeg_demux.c). Apart, so
++ * that engine/ffmpeg/fuzz can feed it hostile bytes.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#ifndef FFTOOLS_PROTOFLIX_PREROLL_H
++#define FFTOOLS_PROTOFLIX_PREROLL_H
++
++#include <stdint.h>
++
++/*
++ * h264: 1 for H.264, 0 for HEVC. extradata: avcC or hvcC, else Annex B.
++ * H.264: every VCL NAL unit has nal_ref_idc 0. HEVC: every VCL NAL unit is a
++ * sub-layer non-reference picture of the highest sub-layer, as hvcC states
++ * it (numTemporalLayers); unknown (Annex B, or 0), never.
++ * A packet that also carries parameter sets (H.264 SPS, PPS; HEVC VPS, SPS,
++ * PPS) is kept: they may be the only copy of an update the pictures after
++ * the target need.
++ * 1: no other picture refers to these; 0: keep the packet.
++ */
++static inline int protoflix_preroll_nonref(int h264, const uint8_t *extradata, int extradata_size,
++                                           const uint8_t *data, int size)
++{
++    const uint8_t *p = data, *end = data + size;
++    int len_size = 0, layers = 1, vcl = 0;
++
++    if (!data || size <= 0)
++        return 0;
++    if (h264) {
++        if (extradata && extradata_size >= 7 && extradata[0] == 1)
++            len_size = (extradata[4] & 3) + 1;
++    } else {
++        if (!extradata || extradata_size < 23 || extradata[0] != 1)
++            return 0;
++        len_size = (extradata[21] & 3) + 1;
++        layers = (extradata[21] >> 3) & 7;
++        if (!layers)
++            return 0;
++    }
++
++    while (p < end) {
++        const uint8_t *nal;
++        int64_t nal_size;
++        if (len_size) {
++            uint32_t n = 0;
++            if (end - p < len_size)
++                return 0;
++            for (int i = 0; i < len_size; i++)
++                n = (n << 8) | *p++;
++            if (n == 0 || n > (uint64_t)(end - p))
++                return 0;
++            nal = p;
++            nal_size = n;
++            p += n;
++        } else {
++            /* Annex B: from one start code to the next. */
++            while (end - p >= 3 && !(p[0] == 0 && p[1] == 0 && p[2] == 1))
++                p++;
++            if (end - p < 3)
++                break;
++            p += 3;
++            nal = p;
++            while (end - p >= 3 && !(p[0] == 0 && p[1] == 0 && (p[2] == 1 || p[2] == 0)))
++                p++;
++            if (end - p < 3)
++                p = end;
++            nal_size = p - nal;
++        }
++        if (nal_size < 2)
++            continue;
++        if (h264) {
++            const int type = nal[0] & 0x1f;
++            if (type == 7 || type == 8)
++                return 0;
++            if (type >= 1 && type <= 5) {
++                if (type == 5 || (nal[0] & 0x60))
++                    return 0;
++                vcl = 1;
++            }
++        } else {
++            const int type = (nal[0] >> 1) & 0x3f, tid = (nal[1] & 7) - 1;
++            if (type >= 32 && type <= 34)
++                return 0;
++            if (type < 32) {
++                if (type > 14 || (type & 1) || tid != layers - 1)
++                    return 0;
++                vcl = 1;
++            }
++        }
++    }
++    return vcl;
++}
++
++#endif /* FFTOOLS_PROTOFLIX_PREROLL_H */

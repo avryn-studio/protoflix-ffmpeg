@@ -1,0 +1,147 @@
+diff --git a/fftools/ffmpeg.h b/fftools/ffmpeg.h
+index f518674..008cf75 100644
+--- a/fftools/ffmpeg.h
++++ b/fftools/ffmpeg.h
+@@ -746,6 +746,8 @@ extern Decoder     **decoders;
+ extern int        nb_decoders;
+ 
+ extern char *vstats_filename;
++/* ProtoFlix (0090): a file read while running, encoder reinit options to apply. */
++extern char *protoflix_reinit_file;
+ 
+ extern float dts_delta_threshold;
+ extern float dts_error_threshold;
+diff --git a/fftools/ffmpeg_enc.c b/fftools/ffmpeg_enc.c
+index 37e67b7..dfa7b74 100644
+--- a/fftools/ffmpeg_enc.c
++++ b/fftools/ffmpeg_enc.c
+@@ -762,6 +762,16 @@ static int encode_frame(OutputFile *of, OutputStream *ost, AVFrame *frame,
+             if (!extradata)
+                 return AVERROR(ENOMEM);
+             memcpy(extradata, enc->extradata, enc->extradata_size);
++            /* ProtoFlix (0090): and its picture size, which the muxer has no
++             * other way to learn (hlsenc writes a new init segment with it). */
++            if (enc->codec_type == AVMEDIA_TYPE_VIDEO) {
++                uint8_t *pc = av_packet_new_side_data(pkt, AV_PKT_DATA_PARAM_CHANGE, 12);
++                if (!pc)
++                    return AVERROR(ENOMEM);
++                AV_WL32(pc, AV_SIDE_DATA_PARAM_CHANGE_DIMENSIONS);
++                AV_WL32(pc + 4, enc->width);
++                AV_WL32(pc + 8, enc->height);
++            }
+             ep->got_first_packet = 1;
+         }
+         // attach stream parameters to first packet if requested
+diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
+index 2bd358f..677841e 100644
+--- a/fftools/ffmpeg_filter.c
++++ b/fftools/ffmpeg_filter.c
+@@ -3466,6 +3466,62 @@ fail:
+     return AVERROR(ENOMEM);
+ }
+ 
++/*
++ * ProtoFlix (0090): -protoflix_reinit_file. The server lowers the picture of
++ * a conversion that does not keep up ("never pause") by appending a line to
++ * this file, in -reinit_opts syntax, for example
++ *   pts=14000000|video_size=1280x534:b=4000000:maxrate=4000000:bufsize=8000000:force_reinit=1
++ * The frames from that time are scaled to the new size and the encoder is
++ * restarted on them: nothing is decoded again, where a new conversion had to
++ * decode from the keyframe before the cut (5 s for 4K HEVC on a small
++ * processor). Read at most every 100 ms, from the video filter graph's
++ * thread only: whole lines, each once. A missing file is no error.
++ */
++static int64_t pf_reinit_polled, pf_reinit_offset;
++
++static void pf_poll_reinit_file(OutputFilterPriv *ofp, void *logctx)
++{
++    char line[1024];
++    int64_t now = av_gettime_relative();
++    FILE *f;
++
++    if (now - pf_reinit_polled < 100000)
++        return;
++    pf_reinit_polled = now;
++    if (!(f = fopen(protoflix_reinit_file, "r")))
++        return;
++    if (fseek(f, pf_reinit_offset, SEEK_SET) < 0) {
++        fclose(f);
++        return;
++    }
++    while (fgets(line, sizeof(line), f)) {
++        size_t n = strlen(line);
++        AVFifo *got = NULL;
++        ReinitOpts o;
++        if (!n || line[n - 1] != '\n')
++            break; /* not whole yet: read again next time */
++        pf_reinit_offset += n;
++        line[n - 1] = 0;
++        if (!line[0])
++            continue;
++        if (parse_reinit_opts(&got, line, logctx) < 0)
++            av_log(logctx, AV_LOG_ERROR, "Ignoring reinit line: %s\n", line);
++        while (got && av_fifo_read(got, &o, 1) >= 0) {
++            if (!ofp->reinit_opts_fifo &&
++                !(ofp->reinit_opts_fifo = av_fifo_alloc2(1, sizeof(o), AV_FIFO_FLAG_AUTO_GROW))) {
++                av_dict_free(&o.dict);
++                continue;
++            }
++            if (av_fifo_write(ofp->reinit_opts_fifo, &o, 1) < 0)
++                av_dict_free(&o.dict);
++            else
++                av_log(logctx, AV_LOG_INFO, "Video output reinit at pts %"PRId64" us\n", o.pts);
++        }
++        av_fifo_freep2(&got);
++    }
++    fclose(f);
++}
++
+ static int check_reinit(FilterGraph *fg, FilterGraphThread *fgt)
+ {
+     int ret, reinit = 0;
+@@ -3473,6 +3529,9 @@ static int check_reinit(FilterGraph *fg, FilterGraphThread *fgt)
+     for (unsigned i = 0; i < fg->nb_outputs; i++) {
+         OutputFilterPriv *ofp = ofp_from_ofilter(fg->outputs[i]);
+ 
++        if (protoflix_reinit_file && fg->outputs[i]->type == AVMEDIA_TYPE_VIDEO)
++            pf_poll_reinit_file(ofp, fg);
++
+         if (ofp->reinit_opts.pts == AV_NOPTS_VALUE && ofp->reinit_opts_fifo &&
+             av_fifo_can_read(ofp->reinit_opts_fifo)) {
+             av_fifo_read(ofp->reinit_opts_fifo, &ofp->reinit_opts, 1);
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+index 1868d10..eb7c4aa 100644
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -52,6 +52,7 @@
+ HWDevice *filter_hw_device;
+ 
+ char *vstats_filename;
++char *protoflix_reinit_file;
+ 
+ float dts_delta_threshold   = 10;
+ float dts_error_threshold   = 3600*30;
+@@ -1028,6 +1029,13 @@ static int opt_vstats_file(void *optctx, const char *opt, const char *arg)
+     return 0;
+ }
+ 
++static int opt_protoflix_reinit_file(void *optctx, const char *opt, const char *arg)
++{
++    av_free(protoflix_reinit_file);
++    protoflix_reinit_file = av_strdup(arg);
++    return protoflix_reinit_file ? 0 : AVERROR(ENOMEM);
++}
++
+ static int opt_vstats(void *optctx, const char *opt, const char *arg)
+ {
+     char filename[40];
+@@ -1902,6 +1910,9 @@ const OptionDef options[] = {
+     { "vstats",                     OPT_TYPE_FUNC,   OPT_VIDEO | OPT_EXPERT,
+         { .func_arg = opt_vstats },
+         "dump video coding statistics to file" },
++    { "protoflix_reinit_file",      OPT_TYPE_FUNC,   OPT_VIDEO | OPT_FUNC_ARG | OPT_EXPERT,
++        { .func_arg = opt_protoflix_reinit_file },
++        "read -reinit_opts lines from this file while running: the video output is resized and its encoder restarted at the time given, with nothing decoded again", "file" },
+     { "vstats_file",                OPT_TYPE_FUNC,   OPT_VIDEO | OPT_FUNC_ARG | OPT_EXPERT,
+         { .func_arg = opt_vstats_file },
+         "dump video coding statistics to file", "file" },

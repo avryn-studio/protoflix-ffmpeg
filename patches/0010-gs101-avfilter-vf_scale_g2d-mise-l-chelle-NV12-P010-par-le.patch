@@ -1,0 +1,1147 @@
+From 0d887ba4058392b9a1ac37f3538d37376a3881a6 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Sat, 10 Oct 2026 23:30:00 +0200
+Subject: [PATCH] =?UTF-8?q?avfilter/vf=5Fscale=5Fg2d:=20mise=20=C3=A0=20l'?=
+ =?UTF-8?q?=C3=A9chelle=20NV12/P010=20par=20le=20G2D=20du=20gs101?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Nouveau filtre vidéo pour le blitter 2D Samsung du Tensor G1 (« G2D »,
+pilote exynos-g2d de Pixel Server, /dev/g2d, ioctl G2D_IOC_PROCESS) :
+mise à l'échelle par le filtre polyphasé matériel (8 × 4 prises) et
+conversion NV12 <-> P010, sans GPU et presque sans processeur.
+
+Options : w, h (mêmes expressions que scale : iw, ih, a…, évaluées par
+scale_eval), format (nv12, p010 ; par défaut celui que la suite accepte),
+quality (jeu de coefficients : 0 = choix de libacryl selon le facteur,
+< 0 plus doux, > 0 plus net), dither (tramage 10 -> 8 bits), input
+(auto, expbuf, userptr, copy) et fallback (swscale bicubique si le G2D
+est absent ou échoue, par défaut).
+
+Tampons d'entrée, du plus économe au plus coûteux :
+ - expbuf : image d'un décodeur V4L2 (hevc_v4l2m2m, h264_v4l2m2m),
+   tampon MMAP retrouvé par /proc/self/maps puis exporté en dma-buf
+   (VIDIOC_EXPBUF sur le descripteur du décodeur). Le pilote exynos_mfc
+   n'a pas encore vidioc_expbuf : refusé, on passe à userptr ;
+ - userptr : adresses de l'image ; pour une image V4L2 (jamais écrite
+   par le processeur), sans nettoyage des caches
+   (G2D_LAYERFLAG_NO_CACHECLEAN) ;
+ - copy : copie dans un dma-buf du tas « system ».
+Sortie : dma-buf du tas « system » projeté (une image ordinaire pour la
+suite : encodeur v4l2m2m, hwupload…), sinon mémoire ordinaire en
+userptr.
+
+Couleurs : le G2D passe par du RVB ; matrice d'après colorspace et
+color_range de l'image (601, 709, 2020 ; limitée ou pleine), aucune
+conversion de primaires ni de courbe. Les propriétés et données annexes
+(métadonnées HDR10 comprises) sont recopiées. Réduction jusqu'à 1/4 et
+agrandissement jusqu'à ×8 par axe ; au-delà, swscale.
+
+Registres d'après libacryl d'AOSP (acrylic_g2d.cpp, Apache-2.0) : tables
+de coefficients et matrices recopiées ; fichier sous LGPL 3 ou plus.
+Mesures sur le Pixel 6 : docs/portage/g2d.md de Pixel Server.
+---
+ configure                  |    1 +
+ libavfilter/Makefile       |    1 +
+ libavfilter/allfilters.c   |    1 +
+ libavfilter/vf_scale_g2d.c | 1051 ++++++++++++++++++++++++++++++++++++
+ 4 files changed, 1054 insertions(+)
+ create mode 100755 libavfilter/vf_scale_g2d.c
+
+diff --git a/configure b/configure
+index daae3e3e..e94bcd08 100755
+--- a/configure
++++ b/configure
+@@ -4235,6 +4235,7 @@ rubberband_filter_deps="librubberband"
+ sab_filter_deps="gpl swscale"
+ scale2ref_filter_deps="swscale"
+ scale_filter_deps="swscale"
++scale_g2d_filter_deps="linux_dma_buf_h linux_videodev2_h swscale"
+ sr_amf_filter_deps="amf"
+ vpp_amf_filter_deps="amf"
+ frc_amf_filter_deps="amf windows_h"
+diff --git a/libavfilter/Makefile b/libavfilter/Makefile
+index e8231532..27af011d 100644
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -482,6 +482,7 @@ OBJS-$(CONFIG_SCALE_CUDA_FILTER)             += vf_scale_cuda.o scale_eval.o sca
+ OBJS-$(CONFIG_SCALE_QSV_FILTER)              += vf_vpp_qsv.o
+ OBJS-$(CONFIG_SCALE_VAAPI_FILTER)            += vf_scale_vaapi.o scale_eval.o vaapi_vpp.o
+ OBJS-$(CONFIG_SCALE_VT_FILTER)               += vf_scale_vt.o scale_eval.o
++OBJS-$(CONFIG_SCALE_G2D_FILTER)              += vf_scale_g2d.o scale_eval.o
+ OBJS-$(CONFIG_SCALE_VULKAN_FILTER)           += vf_scale_vulkan.o vulkan.o vulkan_filter.o
+ OBJS-$(CONFIG_SCALE2REF_FILTER)              += vf_scale.o scale_eval.o framesync.o
+ OBJS-$(CONFIG_SCDET_FILTER)                  += vf_scdet.o
+diff --git a/libavfilter/allfilters.c b/libavfilter/allfilters.c
+index 34422691..87ab0165 100644
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -453,6 +453,7 @@ extern const FFFilter ff_vf_scale_d3d11;
+ extern const FFFilter ff_vf_scale_d3d12;
+ extern const FFFilter ff_vf_scale_qsv;
+ extern const FFFilter ff_vf_scale_vaapi;
++extern const FFFilter ff_vf_scale_g2d;
+ extern const FFFilter ff_vf_scale_vt;
+ extern const FFFilter ff_vf_scale_vulkan;
+ extern const FFFilter ff_vf_scale2ref;
+diff --git a/libavfilter/vf_scale_g2d.c b/libavfilter/vf_scale_g2d.c
+new file mode 100755
+index 00000000..ea5e89f7
+--- /dev/null
++++ b/libavfilter/vf_scale_g2d.c
+@@ -0,0 +1,1051 @@
++/*
++ * Mise à l'échelle et conversion NV12/P010 par le G2D du Tensor G1 (gs101)
++ * Copyright (c) 2026 Pixel Server
++ *
++ * Valeurs des registres (formats, matrices YCbCr <-> RVB, filtre polyphasé
++ * et son choix selon le facteur, mélange) d'après libacryl d'AOSP
++ * (platform/hardware/google/graphics/common, libacryl/acrylic_g2d.cpp et
++ * local_include/uapi/g2d.h, Apache-2.0, (c) Samsung Electronics / AOSP) ;
++ * les tables de coefficients en sont recopiées.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 3 of the License, or (at your option) any later version
++ * (Apache-2.0 tables: version 3 only, not 2.1).
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/**
++ * @file
++ * Filtre scale_g2d : le blitter 2D Samsung du gs101 (pilote exynos-g2d,
++ * /dev/g2d, ioctl G2D_IOC_PROCESS) met une image NV12 ou P010 à la taille
++ * voulue (filtre polyphasé 8 × 4 prises) et la convertit en NV12 ou P010.
++ *
++ * Tampons, du plus économe au plus coûteux (option « input ») :
++ *  - expbuf : l'image vient d'un décodeur V4L2 (hevc_v4l2m2m, h264_v4l2m2m),
++ *    projetée par mmap depuis /dev/videoN : le tampon du MFC est exporté en
++ *    dma-buf (VIDIOC_EXPBUF sur le descripteur du décodeur, retrouvé par
++ *    /proc/self/maps) et donné tel quel au G2D, sans copie ni maintenance
++ *    des caches (l'exportateur vb2 n'en fait pas, et le processeur n'a pas
++ *    touché l'image) ;
++ *  - userptr : adresses de l'image (pages épinglées par le pilote) ; pour
++ *    une image V4L2, sans nettoyage des caches (G2D_LAYERFLAG_NO_CACHECLEAN) ;
++ *  - copy : copie dans un dma-buf du tas « system ».
++ * La sortie est un dma-buf du tas « system » projeté en mémoire : une image
++ * ordinaire pour la suite (encodeur v4l2m2m, hwupload…).
++ *
++ * Le G2D n'a pas de chemin YCbCr -> YCbCr direct : il passe par du RVB avec
++ * la matrice de l'image (601/709/2020, plage limitée ou pleine), sans
++ * changer de primaires ni de courbe ; les métadonnées (HDR10 comprises)
++ * sont recopiées. En cas d'échec du G2D (absent, refus, erreur) et si
++ * fallback=1, swscale (bicubique) prend le relais.
++ */
++
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
++#include <linux/videodev2.h>
++
++#include "libavutil/buffer.h"
++#include "libavutil/imgutils.h"
++#include "libavutil/internal.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
++#include "libswscale/swscale.h"
++
++/* POSIX 2008, absent du mode POSIX 2001 où ffmpeg compile */
++#ifndef O_CLOEXEC
++#define O_CLOEXEC 02000000
++#endif
++
++#include "avfilter.h"
++#include "filters.h"
++#include "formats.h"
++#include "scale_eval.h"
++#include "video.h"
++
++/* --- interface du pilote exynos-g2d (g2d_uapi.h) --- */
++enum {
++    G2DSFR_IMG_STRIDE, G2DSFR_IMG_COLORMODE, G2DSFR_IMG_LEFT, G2DSFR_IMG_TOP,
++    G2DSFR_IMG_RIGHT, G2DSFR_IMG_BOTTOM, G2DSFR_IMG_WIDTH, G2DSFR_IMG_HEIGHT,
++    G2DSFR_IMG_FIELD_COUNT,
++};
++enum {
++    G2DSFR_SRC_COMMAND = G2DSFR_IMG_FIELD_COUNT, G2DSFR_SRC_SELECT,
++    G2DSFR_SRC_ROTATE, G2DSFR_SRC_DSTLEFT, G2DSFR_SRC_DSTTOP,
++    G2DSFR_SRC_DSTRIGHT, G2DSFR_SRC_DSTBOTTOM, G2DSFR_SRC_SCALECONTROL,
++    G2DSFR_SRC_XSCALE, G2DSFR_SRC_YSCALE, G2DSFR_SRC_XPHASE,
++    G2DSFR_SRC_YPHASE, G2DSFR_SRC_COLOR, G2DSFR_SRC_ALPHA, G2DSFR_SRC_BLEND,
++    G2DSFR_SRC_YCBCRMODE, G2DSFR_SRC_HDRMODE, G2DSFR_SRC_Y_HEADER_STRIDE,
++    G2DSFR_SRC_Y_PAYLOAD_STRIDE, G2DSFR_SRC_C_HEADER_STRIDE,
++    G2DSFR_SRC_C_PAYLOAD_STRIDE, G2DSFR_SRC_SBWCINFO, G2DSFR_SRC_FIELD_COUNT,
++};
++enum {
++    G2DSFR_DST_YCBCRMODE = G2DSFR_IMG_FIELD_COUNT, G2DSFR_DST_Y_HEADER_STRIDE,
++    G2DSFR_DST_Y_PAYLOAD_STRIDE, G2DSFR_DST_C_HEADER_STRIDE,
++    G2DSFR_DST_C_PAYLOAD_STRIDE, G2DSFR_DST_SBWCINFO, G2DSFR_DST_FIELD_COUNT,
++};
++
++struct g2d_reg {
++    uint32_t offset;
++    uint32_t value;
++};
++
++struct g2d_commands {
++    uint32_t       *target;
++    uint32_t       *source[16];
++    struct g2d_reg *extra;
++    uint32_t        num_extra_regs;
++};
++
++struct g2d_buffer_data {
++    union {
++        unsigned long userptr;
++        struct {
++            int32_t  fd;
++            uint32_t offset;
++        } dmabuf;
++    };
++    uint32_t length;
++};
++
++struct g2d_layer_data {
++    uint32_t               flags;
++    int32_t                fence;
++    uint32_t               buffer_type;
++    uint32_t               num_buffers;
++    struct g2d_buffer_data buffer[4];
++};
++
++struct g2d_task_data {
++    uint32_t               version;
++    uint32_t               flags;
++    uint32_t               laptime_in_usec;
++    uint32_t               priority;
++    uint32_t               num_source;
++    uint32_t               num_release_fences;
++    int32_t               *release_fences;
++    struct g2d_layer_data  target;
++    struct g2d_layer_data *source;
++    struct g2d_commands    commands;
++};
++
++#define G2D_BUFTYPE_USERPTR          2
++#define G2D_BUFTYPE_DMABUF           3
++#define G2D_LAYERFLAG_NO_CACHECLEAN  (1 << 16)
++#define G2D_FLAG_ERROR               (1 << 5)
++#define G2D_IOC_PROCESS              _IOWR('M', 3, struct g2d_task_data)
++#define G2D_IOC_VERSION              _IOR('M', 7, uint32_t)
++
++/* --- libacryl : local_include/uapi/g2d.h --- */
++#define G2D_FMT_NV12               ((8 << 16) | (1 << 24) | 0x3210)
++#define G2D_FMT_YCBCR_10BIT        (1 << 28)
++#define G2D_YCBCRMODE_DITHER       (1 << 2)
++#define G2D_YCBCRMODE_WIDE         (1 << 4)
++#define G2D_YCBCRMODE_OFFX         (2 << 8)
++#define G2D_YCBCRMODE_OFFY         (2 << 12)
++#define G2D_BLEND_SRCCOPY          (6 | (1 << 8))
++#define G2D_LAYERCMD_VALID         (1 << 0)
++#define G2D_LAYERCMD_OPAQUE        (1 << 1)
++#define G2D_SCALECONTROL_POLYPHASE 3
++#define G2D_SCALE_FACTOR(from, to) ((uint32_t)(((uint64_t)(from) << 16) / (to)))
++#define G2D_MAX_SIZE               8192
++
++/* --- libacryl : acrylic_g2d.cpp, matrices (601/709/2020 × limitée/pleine) --- */
++static const uint16_t ycbcr2rgb[6][9] = {
++    { 0x0254, 0x0000, 0x0331, 0x0254, 0xFF37, 0xFE60, 0x0254, 0x0409, 0x0000 }, /* 601 limitée */
++    { 0x0200, 0x0000, 0x02BE, 0x0200, 0xFF54, 0xFE9B, 0x0200, 0x0377, 0x0000 }, /* 601 pleine */
++    { 0x0254, 0x0000, 0x0396, 0x0254, 0xFF93, 0xFEEF, 0x0254, 0x043A, 0x0000 }, /* 709 limitée */
++    { 0x0200, 0x0000, 0x0314, 0x0200, 0xFFA2, 0xFF16, 0x0200, 0x03A1, 0x0000 }, /* 709 pleine */
++    { 0x0254, 0x0000, 0x035B, 0x0254, 0xFFA0, 0xFEB3, 0x0254, 0x0449, 0x0000 }, /* 2020 limitée */
++    { 0x0200, 0x0000, 0x02E2, 0x0200, 0xFFAE, 0xFEE2, 0x0200, 0x03AE, 0x0000 }, /* 2020 pleine */
++};
++static const uint16_t rgb2ycbcr[6][9] = {
++    { 0x0083, 0x0102, 0x0032, 0xFFB4, 0xFF6B, 0x00E1, 0x00E1, 0xFF44, 0xFFDB },
++    { 0x0099, 0x012D, 0x003A, 0xFFA8, 0xFF53, 0x0106, 0x0106, 0xFF25, 0xFFD5 },
++    { 0x005D, 0x013A, 0x0020, 0xFFCC, 0xFF53, 0x00E1, 0x00E1, 0xFF34, 0xFFEB },
++    { 0x006D, 0x016E, 0x0025, 0xFFC4, 0xFF36, 0x0106, 0x0106, 0xFF12, 0xFFE8 },
++    { 0x0074, 0x012A, 0x001A, 0xFFC1, 0xFF5A, 0x00E1, 0x00E1, 0xFF31, 0xFFEE },
++    { 0x0087, 0x015B, 0x001E, 0xFFB7, 0xFF43, 0x0106, 0x0106, 0xFF0F, 0xFFEB },
++};
++
++/* --- libacryl : acrylic_g2d.cpp, filtre polyphasé (7 jeux × 9 phases) --- */
++#define SI11(v) ((uint32_t)((v) & 0x7FF))
++#define H8(a, b, c, d, e, f, g, h) { SI11(a), SI11(b), SI11(c), SI11(d), SI11(e), SI11(f), SI11(g), SI11(h) }
++#define V4(a, b, c, d) { SI11(a), SI11(b), SI11(c), SI11(d) }
++static const uint32_t hcoef[7][9][8] = {
++    { H8(0, 0, 0, 512, 0, 0, 0, 0), H8(-2, 8, -25, 509, 30, -9, 2, -1), H8(-4, 14, -46, 499, 64, -19, 5, -1),
++      H8(-5, 20, -62, 482, 101, -30, 8, -2), H8(-5, 23, -73, 458, 142, -41, 12, -3), H8(-6, 25, -80, 429, 185, -53, 15, -3),
++      H8(-6, 26, -83, 395, 228, -63, 19, -4), H8(-6, 25, -82, 357, 273, -71, 21, -5), H8(-5, 23, -78, 316, 316, -78, 23, -5) },
++    { H8(12, -32, 56, 444, 52, -32, 12, 0), H8(9, -24, 29, 445, 82, -39, 13, -3), H8(7, -16, 6, 438, 112, -46, 14, -3),
++      H8(5, -9, -14, 426, 144, -52, 15, -3), H8(3, -3, -30, 410, 177, -58, 16, -3), H8(2, 2, -43, 390, 211, -63, 16, -3),
++      H8(1, 7, -53, 365, 244, -66, 16, -2), H8(0, 10, -60, 338, 277, -66, 15, -2), H8(-1, 13, -65, 309, 309, -65, 13, -1) },
++    { H8(8, -44, 100, 384, 100, -44, 8, 0), H8(9, -40, 77, 382, 123, -47, 8, 0), H8(8, -36, 57, 377, 147, -49, 7, 1),
++      H8(8, -32, 38, 369, 171, -49, 5, 2), H8(8, -27, 20, 358, 196, -48, 3, 2), H8(7, -22, 5, 344, 221, -47, 1, 3),
++      H8(7, -18, -9, 329, 245, -43, -2, 3), H8(5, -13, -20, 310, 268, -37, -5, 4), H8(5, -9, -30, 290, 290, -30, -9, 5) },
++    { H8(-3, -31, 130, 320, 130, -31, -3, 0), H8(-3, -32, 113, 319, 147, -29, -6, 3), H8(-1, -33, 97, 315, 165, -26, -8, 3),
++      H8(0, -32, 81, 311, 182, -22, -11, 3), H8(1, -31, 66, 304, 199, -17, -13, 3), H8(2, -30, 52, 296, 216, -11, -16, 3),
++      H8(2, -28, 38, 286, 232, -3, -18, 3), H8(3, -25, 26, 274, 247, 5, -21, 3), H8(3, -23, 15, 261, 261, 15, -23, 3) },
++    { H8(-11, 0, 140, 255, 140, 0, -12, 0), H8(-10, -4, 129, 254, 151, 5, -13, 0), H8(-9, -7, 117, 253, 163, 10, -14, -1),
++      H8(-8, -10, 106, 250, 174, 16, -15, -1), H8(-7, -12, 95, 246, 185, 22, -16, -1), H8(-6, -14, 85, 241, 195, 29, -16, -2),
++      H8(-5, -15, 74, 236, 204, 37, -17, -2), H8(-5, -16, 64, 229, 214, 46, -17, -3), H8(-4, -17, 55, 222, 222, 55, -17, -4) },
++    { H8(-5, 31, 133, 195, 133, 31, -6, 0), H8(-5, 27, 126, 195, 139, 37, -4, -3), H8(-5, 23, 119, 194, 146, 41, -3, -3),
++      H8(-5, 19, 112, 193, 152, 47, -2, -4), H8(-5, 16, 105, 191, 158, 53, -2, -4), H8(-5, 12, 98, 189, 163, 59, 0, -4),
++      H8(-5, 10, 91, 185, 169, 65, 1, -4), H8(-5, 7, 84, 182, 174, 71, 3, -4), H8(-5, 5, 78, 178, 178, 78, 5, -5) },
++    { H8(10, 52, 118, 152, 118, 52, 10, 0), H8(9, 48, 114, 152, 122, 56, 11, 0), H8(7, 45, 110, 151, 125, 60, 13, 1),
++      H8(6, 41, 106, 150, 129, 64, 15, 1), H8(5, 38, 102, 149, 132, 68, 17, 1), H8(4, 35, 98, 148, 135, 72, 19, 1),
++      H8(4, 31, 94, 146, 138, 77, 21, 1), H8(3, 29, 89, 145, 140, 81, 23, 2), H8(2, 26, 85, 143, 143, 85, 26, 2) },
++};
++static const uint32_t vcoef[7][9][4] = {
++    { V4(0, 512, 0, 0), V4(-15, 508, 20, -1), V4(-25, 495, 45, -3), V4(-31, 473, 75, -5), V4(-33, 443, 110, -8),
++      V4(-33, 408, 148, -11), V4(-31, 367, 190, -14), V4(-27, 324, 234, -19), V4(-23, 279, 279, -23) },
++    { V4(32, 448, 32, 0), V4(17, 446, 55, -6), V4(3, 437, 79, -7), V4(-7, 421, 107, -9), V4(-14, 399, 138, -11),
++      V4(-18, 373, 170, -13), V4(-20, 343, 204, -15), V4(-20, 310, 240, -18), V4(-19, 275, 275, -19) },
++    { V4(61, 390, 61, 0), V4(46, 390, 83, -7), V4(31, 383, 106, -8), V4(19, 371, 130, -8), V4(9, 356, 156, -9),
++      V4(2, 337, 183, -10), V4(-3, 315, 210, -10), V4(-7, 291, 238, -10), V4(-9, 265, 265, -9) },
++    { V4(85, 341, 86, 0), V4(71, 341, 105, -5), V4(56, 336, 124, -4), V4(43, 328, 145, -4), V4(32, 317, 166, -3),
++      V4(23, 304, 187, -2), V4(16, 288, 209, -1), V4(9, 271, 231, 1), V4(5, 251, 251, 5) },
++    { V4(104, 304, 104, 0), V4(89, 302, 120, 1), V4(76, 298, 136, 2), V4(63, 293, 153, 3), V4(52, 285, 170, 5),
++      V4(42, 275, 188, 7), V4(33, 264, 205, 10), V4(26, 251, 221, 14), V4(20, 236, 236, 20) },
++    { V4(118, 276, 118, 0), V4(103, 273, 129, 7), V4(90, 270, 143, 9), V4(78, 266, 157, 11), V4(67, 260, 171, 14),
++      V4(57, 253, 185, 17), V4(48, 244, 199, 21), V4(40, 234, 211, 27), V4(33, 223, 223, 33) },
++    { V4(127, 258, 127, 0), V4(111, 252, 135, 14), V4(100, 250, 147, 15), V4(88, 247, 159, 18), V4(78, 242, 171, 21),
++      V4(68, 237, 182, 25), V4(59, 230, 193, 30), V4(50, 222, 204, 36), V4(43, 213, 213, 43) },
++};
++
++enum { ENTREE_AUTO, ENTREE_EXPBUF, ENTREE_USERPTR, ENTREE_COPIE };
++enum { MODE_EXPBUF, MODE_USERPTR, MODE_COPIE, MODE_LOGICIEL, MODE_NB };
++static const char *const noms_modes[MODE_NB] = { "expbuf", "userptr", "copy", "swscale" };
++
++#define NB_EXPORTS 64
++
++/* Projection V4L2 (mmap d'un tampon MMAP) reconnue, et son export dma-buf. */
++typedef struct G2DExport {
++    const uint8_t *debut;
++    size_t         taille;
++    int            fd;      ///< dma-buf exporté, ou -1 (projection V4L2 sans export)
++} G2DExport;
++
++/* Tampon dma-buf du tas « system », projeté. */
++typedef struct G2DTampon {
++    int      fd;
++    uint8_t *ptr;
++    size_t   taille;
++} G2DTampon;
++
++typedef struct ScaleG2DContext {
++    const AVClass *class;
++
++    char *w_expr, *h_expr;
++    enum AVPixelFormat format;
++    int quality;
++    int dither;
++    int input;
++    int fallback;
++
++    int g2d;                ///< /dev/g2d, ou -1
++    int tas;                ///< /dev/dma_heap/system, ou -1
++    int logiciel;           ///< passé à swscale pour de bon
++    int copie_forcee;       ///< le G2D a refusé l'image sans copie : copier
++    AVBufferPool *pool_sortie, *pool_entree;
++    size_t taille_sortie, taille_entree;
++    int pas_sortie, pas_entree;
++
++    struct g2d_reg extra[512];
++    unsigned nb_extra;
++    int cle_extra;          ///< matrice et jeux de coefficients des registres en place
++
++    G2DExport exports[NB_EXPORTS];
++    int nb_exports;
++    int export_refuse;      ///< EXPBUF impossible : ne plus essayer
++
++    struct SwsContext *sws;
++
++    int64_t nb_images[MODE_NB];
++    int64_t laptime_us, ioctl_us;
++} ScaleG2DContext;
++
++static av_cold int scale_g2d_init(AVFilterContext *ctx)
++{
++    ScaleG2DContext *s = ctx->priv;
++    uint32_t version = 0;
++
++    s->g2d = -1;            /* uninit ne ferme pas le descripteur 0 après un refus */
++    s->tas = -1;
++    s->cle_extra = -1;
++    if (s->format != AV_PIX_FMT_NONE && s->format != AV_PIX_FMT_NV12 &&
++        s->format != AV_PIX_FMT_P010) {
++        av_log(ctx, AV_LOG_ERROR, "format de sortie %s non pris en charge (nv12, p010)\n",
++               av_get_pix_fmt_name(s->format));
++        return AVERROR(EINVAL);
++    }
++    s->g2d = open("/dev/g2d", O_RDWR | O_CLOEXEC);
++    if (s->g2d < 0 || ioctl(s->g2d, G2D_IOC_VERSION, &version) < 0) {
++        int err = AVERROR(errno);
++        if (s->g2d >= 0)
++            close(s->g2d);
++        s->g2d = -1;
++        if (!s->fallback) {
++            av_log(ctx, AV_LOG_ERROR, "/dev/g2d : %s\n", av_err2str(err));
++            return err;
++        }
++        av_log(ctx, AV_LOG_WARNING, "/dev/g2d : %s ; repli sur swscale\n",
++               av_err2str(err));
++        s->logiciel = 1;
++        return 0;
++    }
++    s->tas = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
++    if (s->tas < 0)
++        av_log(ctx, AV_LOG_VERBOSE, "/dev/dma_heap/system : %s ; sortie en mémoire ordinaire\n",
++               av_err2str(AVERROR(errno)));
++    av_log(ctx, AV_LOG_VERBOSE, "G2D, interface %u\n", version);
++    return 0;
++}
++
++static void vider_exports(ScaleG2DContext *s)
++{
++    for (int i = 0; i < s->nb_exports; i++)
++        if (s->exports[i].fd >= 0)
++            close(s->exports[i].fd);
++    s->nb_exports = 0;
++}
++
++static av_cold void scale_g2d_uninit(AVFilterContext *ctx)
++{
++    ScaleG2DContext *s = ctx->priv;
++    int64_t n = 0, g = 0;
++
++    for (int i = 0; i < MODE_NB; i++)
++        n += s->nb_images[i];
++    g = n - s->nb_images[MODE_LOGICIEL];
++    if (n)
++        av_log(ctx, AV_LOG_INFO, "%"PRId64" images : expbuf %"PRId64", userptr %"PRId64
++               ", copy %"PRId64", swscale %"PRId64" ; G2D %.2f ms (matériel), "
++               "%.2f ms (ioctl) par image\n", n, s->nb_images[MODE_EXPBUF],
++               s->nb_images[MODE_USERPTR], s->nb_images[MODE_COPIE],
++               s->nb_images[MODE_LOGICIEL], g ? s->laptime_us / 1e3 / g : 0.0,
++               g ? s->ioctl_us / 1e3 / g : 0.0);
++
++    vider_exports(s);
++    av_buffer_pool_uninit(&s->pool_sortie);
++    av_buffer_pool_uninit(&s->pool_entree);
++    sws_freeContext(s->sws);
++    s->sws = NULL;
++    if (s->g2d >= 0)
++        close(s->g2d);
++    if (s->tas >= 0)
++        close(s->tas);
++    s->g2d = s->tas = -1;
++}
++
++static int query_formats(const AVFilterContext *ctx,
++                         AVFilterFormatsConfig **cfg_in,
++                         AVFilterFormatsConfig **cfg_out)
++{
++    static const enum AVPixelFormat fmts[] = {
++        AV_PIX_FMT_NV12, AV_PIX_FMT_P010, AV_PIX_FMT_NONE,
++    };
++    const ScaleG2DContext *s = ctx->priv;
++    int ret;
++
++    ret = ff_formats_ref(ff_make_format_list(fmts), &cfg_in[0]->formats);
++    if (ret < 0)
++        return ret;
++    if (s->format != AV_PIX_FMT_NONE)
++        return ff_formats_ref(ff_make_formats_list_singleton(s->format),
++                              &cfg_out[0]->formats);
++    return ff_formats_ref(ff_make_format_list(fmts), &cfg_out[0]->formats);
++}
++
++static int scale_g2d_config_output(AVFilterLink *outlink)
++{
++    AVFilterContext *ctx = outlink->src;
++    AVFilterLink *inlink = ctx->inputs[0];
++    ScaleG2DContext *s = ctx->priv;
++    int w, h, ret;
++
++    ret = ff_scale_eval_dimensions(s, s->w_expr, s->h_expr, inlink, outlink, &w, &h);
++    if (ret < 0)
++        return ret;
++    ff_scale_adjust_dimensions(inlink, &w, &h, SCALE_FORCE_OAR_DISABLE, 2, 1.f);
++    if (w <= 0 || h <= 0 || w > G2D_MAX_SIZE || h > G2D_MAX_SIZE) {
++        av_log(ctx, AV_LOG_ERROR, "taille de sortie %dx%d impossible\n", w, h);
++        return AVERROR(EINVAL);
++    }
++    outlink->w = w;
++    outlink->h = h;
++    if (inlink->sample_aspect_ratio.num)
++        outlink->sample_aspect_ratio = av_mul_q((AVRational){ h * inlink->w, w * inlink->h },
++                                                inlink->sample_aspect_ratio);
++    else
++        outlink->sample_aspect_ratio = inlink->sample_aspect_ratio;
++
++    av_buffer_pool_uninit(&s->pool_sortie);
++    av_buffer_pool_uninit(&s->pool_entree);
++    s->cle_extra = -1;
++    s->pas_sortie = FFALIGN(w * (outlink->format == AV_PIX_FMT_P010 ? 2 : 1), 64);
++    s->taille_sortie = FFALIGN((size_t)s->pas_sortie * h * 3 / 2, 4096);
++    av_log(ctx, AV_LOG_VERBOSE, "%dx%d %s -> %dx%d %s%s\n", inlink->w, inlink->h,
++           av_get_pix_fmt_name(inlink->format), w, h,
++           av_get_pix_fmt_name(outlink->format), s->logiciel ? " (swscale)" : "");
++    return 0;
++}
++
++/* --- tampons dma-buf du tas « system » --- */
++
++static void tampon_libere(void *opaque, uint8_t *data)
++{
++    G2DTampon *t = opaque;
++
++    munmap(t->ptr, t->taille);
++    close(t->fd);
++    av_free(t);
++}
++
++static AVBufferRef *tampon_alloue(void *opaque, size_t taille)
++{
++    ScaleG2DContext *s = opaque;
++    struct dma_heap_allocation_data a = {
++        .len = taille, .fd_flags = O_RDWR | O_CLOEXEC,
++    };
++    G2DTampon *t;
++    AVBufferRef *ref;
++
++    if (s->tas < 0 || ioctl(s->tas, DMA_HEAP_IOCTL_ALLOC, &a) < 0)
++        return NULL;
++    t = av_mallocz(sizeof(*t));
++    if (!t) {
++        close(a.fd);
++        return NULL;
++    }
++    t->fd = a.fd;
++    t->taille = taille;
++    t->ptr = mmap(NULL, taille, PROT_READ | PROT_WRITE, MAP_SHARED, t->fd, 0);
++    if (t->ptr == MAP_FAILED) {
++        close(t->fd);
++        av_free(t);
++        return NULL;
++    }
++    ref = av_buffer_create(t->ptr, taille, tampon_libere, t, 0);
++    if (!ref)
++        tampon_libere(t, t->ptr);
++    return ref;
++}
++
++static void synchro(const AVBufferRef *ref, uint64_t drapeaux)
++{
++    G2DTampon *t = av_buffer_pool_buffer_get_opaque(ref);
++    struct dma_buf_sync sy = { .flags = drapeaux };
++
++    if (t)
++        ioctl(t->fd, DMA_BUF_IOCTL_SYNC, &sy);
++}
++
++/* Tampon de sortie : dma-buf si possible, sinon mémoire ordinaire (USERPTR). */
++static AVBufferRef *tampon_pool(ScaleG2DContext *s, AVBufferPool **pool, size_t taille)
++{
++    if (!*pool) {
++        if (s->tas >= 0)
++            *pool = av_buffer_pool_init2(taille, s, tampon_alloue, NULL);
++        else
++            *pool = av_buffer_pool_init(taille, av_buffer_alloc);
++        if (!*pool)
++            return NULL;
++    }
++    return av_buffer_pool_get(*pool);
++}
++
++/* --- images d'un décodeur V4L2 : projection et export --- */
++
++/*
++ * La projection V4L2 qui contient [p, p + n), d'après /proc/self/maps :
++ * périphérique caractère /dev/video*, décalage = mem_offset du tampon.
++ * Renvoie 0 et remplit début/fin/décalage/inode, ou une erreur.
++ */
++static int projection_v4l2(const uint8_t *p, size_t n, uintptr_t *debut,
++                           uintptr_t *fin, uint64_t *decalage, ino_t *inode,
++                           dev_t *dev)
++{
++    char ligne[512];
++    FILE *f = fopen("/proc/self/maps", "re");
++    int ret = AVERROR(ENOENT);
++
++    if (!f)
++        return AVERROR(errno);
++    while (fgets(ligne, sizeof(ligne), f)) {
++        unsigned long d, e, ino;
++        unsigned long long off;
++        unsigned maj, min;
++        int pos = 0;
++
++        if (sscanf(ligne, "%lx-%lx %*s %llx %x:%x %lu %n", &d, &e, &off,
++                   &maj, &min, &ino, &pos) < 6 || !pos)
++            continue;
++        if ((uintptr_t)p < d || (uintptr_t)p >= e)
++            continue;
++        if ((uintptr_t)p + n > e || strncmp(ligne + pos, "/dev/video", 10))
++            break;
++        *debut = d;
++        *fin = e;
++        *decalage = off;
++        *inode = ino;
++        *dev = makedev(maj, min);
++        ret = 0;
++        break;
++    }
++    fclose(f);
++    return ret;
++}
++
++/* Exporte le plan du tampon MMAP projeté au décalage donné, ou -1. */
++static int exporter(void *log, ino_t inode, dev_t dev, uint64_t decalage)
++{
++    static const uint32_t types[] = {
++        V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_VIDEO_CAPTURE,
++        V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_VIDEO_OUTPUT,
++    };
++    DIR *d = opendir("/proc/self/fd");
++    struct dirent *e;
++    int res = -1;
++
++    if (!d)
++        return -1;
++    while (res < 0 && (e = readdir(d))) {
++        struct stat st;
++        int fd = atoi(e->d_name);
++
++        if (e->d_name[0] < '0' || e->d_name[0] > '9' ||
++            fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode) ||
++            st.st_ino != inode || st.st_dev != dev)
++            continue;
++        for (int t = 0; res < 0 && t < FF_ARRAY_ELEMS(types); t++) {
++            int mp = types[t] == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
++                     types[t] == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++            for (uint32_t i = 0; res < 0 && i < VIDEO_MAX_FRAME; i++) {
++                struct v4l2_plane plans[VIDEO_MAX_PLANES] = { 0 };
++                struct v4l2_buffer b = {
++                    .type = types[t], .memory = V4L2_MEMORY_MMAP, .index = i,
++                };
++                struct v4l2_exportbuffer x = {
++                    .type = types[t], .index = i, .flags = O_RDONLY | O_CLOEXEC,
++                };
++                int trouve = -1;
++
++                if (mp) {
++                    b.m.planes = plans;
++                    b.length = VIDEO_MAX_PLANES;
++                }
++                if (ioctl(fd, VIDIOC_QUERYBUF, &b) < 0)
++                    break;
++                if (mp) {
++                    for (uint32_t p = 0; p < b.length; p++)
++                        if (plans[p].m.mem_offset == decalage)
++                            trouve = p;
++                } else if (b.m.offset == decalage) {
++                    trouve = 0;
++                }
++                if (trouve < 0)
++                    continue;
++                x.plane = trouve;
++                if (ioctl(fd, VIDIOC_EXPBUF, &x) < 0) {
++                    av_log(log, AV_LOG_VERBOSE, "VIDIOC_EXPBUF : %s\n",
++                           av_err2str(AVERROR(errno)));
++                    closedir(d);
++                    return -2;
++                }
++                res = x.fd;
++            }
++        }
++    }
++    closedir(d);
++    return res;
++}
++
++/*
++ * Projection V4L2 de l'octet p (tampon frame->buf[] qui le contient), mise en
++ * cache : NULL si l'image ne vient pas d'un tampon MMAP de V4L2.
++ */
++static const G2DExport *chercher_export(AVFilterContext *ctx, const AVFrame *in,
++                                        const uint8_t *p, size_t n, int exporter_aussi)
++{
++    ScaleG2DContext *s = ctx->priv;
++    const AVBufferRef *ref = NULL;
++    G2DExport *x;
++    uintptr_t debut, fin;
++    uint64_t decalage;
++    ino_t inode;
++    dev_t dev;
++
++    for (int i = 0; i < AV_NUM_DATA_POINTERS && in->buf[i]; i++)
++        if (p >= in->buf[i]->data && p + n <= in->buf[i]->data + in->buf[i]->size)
++            ref = in->buf[i];
++    if (!ref)
++        return NULL;
++    for (int i = 0; i < s->nb_exports; i++) {
++        x = &s->exports[i];
++        if (x->debut == ref->data && x->taille == ref->size) {
++            if (x->fd == -1 && exporter_aussi && !s->export_refuse)
++                break;              /* connue, export à tenter */
++            return x;
++        }
++    }
++    if (projection_v4l2(ref->data, ref->size, &debut, &fin, &decalage, &inode, &dev) < 0 ||
++        debut != (uintptr_t)ref->data)
++        return NULL;
++    x = NULL;
++    for (int i = 0; i < s->nb_exports; i++)
++        if (s->exports[i].debut == ref->data && s->exports[i].taille == ref->size)
++            x = &s->exports[i];
++    if (!x) {
++        if (s->nb_exports == NB_EXPORTS)
++            vider_exports(s);
++        x = &s->exports[s->nb_exports++];
++        x->debut = ref->data;
++        x->taille = ref->size;
++        x->fd = -1;
++    }
++    if (exporter_aussi && !s->export_refuse && x->fd == -1) {
++        int fd = exporter(ctx, inode, dev, decalage);
++        if (fd == -2) {
++            s->export_refuse = 1;
++            av_log(ctx, AV_LOG_WARNING, "export dma-buf du décodeur V4L2 refusé : USERPTR\n");
++        } else if (fd >= 0) {
++            struct stat st;
++            /* la taille du dma-buf doit couvrir la projection */
++            if (fstat(fd, &st) == 0 && st.st_size && (size_t)st.st_size < ref->size) {
++                close(fd);
++                fd = -1;
++            }
++            x->fd = fd;
++        }
++    }
++    return x;
++}
++
++/* --- registres --- */
++
++static unsigned coef_index(uint32_t facteur, int qualite)
++{
++    static const uint32_t seuils[7] = {
++        G2D_SCALE_FACTOR(8, 8), G2D_SCALE_FACTOR(8, 7), G2D_SCALE_FACTOR(8, 6),
++        G2D_SCALE_FACTOR(8, 5), G2D_SCALE_FACTOR(8, 4), G2D_SCALE_FACTOR(8, 3),
++        G2D_SCALE_FACTOR(8, 2),
++    };
++    int i = 6;
++
++    for (int k = 0; k < 7; k++)
++        if (facteur <= seuils[k]) {
++            i = k;
++            break;
++        }
++    /* quality : 0 auto (libacryl), < 0 plus doux, > 0 plus net */
++    if (i > 0)
++        i = av_clip(i - qualite, 1, 6);
++    return i;
++}
++
++/* Coefficients du filtre de la couche 0 (0x6000) : V puis H, par phase puis
++ * par prise (parcours de __writeFilterCoefficients() de libacryl) ; le jeu
++ * 0 est la valeur de reset. */
++static unsigned ecrire_filtre(struct g2d_reg *r, uint32_t base, unsigned iv, unsigned ih)
++{
++    unsigned n = 0;
++
++    if (iv)
++        for (unsigned ph = 0; ph < 9; ph++)
++            for (unsigned t = 0; t < 4; t++, n++) {
++                r[n].offset = base + 4 * ph + 9 * 4 * t;
++                r[n].value  = vcoef[iv][ph][t];
++            }
++    base += sizeof(vcoef[0]);
++    if (ih)
++        for (unsigned ph = 0; ph < 9; ph++)
++            for (unsigned t = 0; t < 8; t++, n++) {
++                r[n].offset = base + 4 * ph + 9 * 4 * t;
++                r[n].value  = hcoef[ih][ph][t];
++            }
++    return n;
++}
++
++static void preparer_extra(ScaleG2DContext *s, int matrice, uint32_t xs, uint32_t ys)
++{
++    int cle = matrice | (coef_index(xs, s->quality) << 4) | (coef_index(ys, s->quality) << 8);
++    unsigned n = 0;
++
++    if (cle == s->cle_extra)
++        return;
++    for (int i = 0; i < 9; i++, n++) {        /* cible : RVB -> YCbCr */
++        s->extra[n].offset = 0x2100 + 4 * i;
++        s->extra[n].value  = rgb2ycbcr[matrice][i];
++    }
++    for (int i = 0; i < 9; i++, n++) {        /* source 0 : YCbCr -> RVB */
++        s->extra[n].offset = 0x2000 + 4 * i;
++        s->extra[n].value  = ycbcr2rgb[matrice][i];
++    }
++    if (xs != G2D_SCALE_FACTOR(1, 1) || ys != G2D_SCALE_FACTOR(1, 1)) {
++        n += ecrire_filtre(s->extra + n, 0x6000, coef_index(ys, s->quality),
++                           coef_index(xs, s->quality));
++        /* chrominance 4:2:0 : facteurs divisés par 2 (getChromaScaleFactor) */
++        n += ecrire_filtre(s->extra + n, 0x6000 + 0x200, coef_index(ys / 2, s->quality),
++                           coef_index(xs / 2, s->quality));
++    }
++    s->nb_extra = n;
++    s->cle_extra = cle;
++}
++
++static int matrice_image(const AVFrame *f)
++{
++    int norme;
++
++    switch (f->colorspace) {
++    case AVCOL_SPC_BT2020_NCL:
++    case AVCOL_SPC_BT2020_CL:
++        norme = 2;
++        break;
++    case AVCOL_SPC_BT470BG:
++    case AVCOL_SPC_SMPTE170M:
++    case AVCOL_SPC_FCC:
++        norme = 0;
++        break;
++    case AVCOL_SPC_BT709:
++        norme = 1;
++        break;
++    default:
++        norme = f->height >= 720 ? 1 : 0;
++        break;
++    }
++    return norme * 2 + (f->color_range == AVCOL_RANGE_JPEG);
++}
++
++/* Une couche (source ou cible) : num_buffers = 2 (un tampon par plan). */
++static void couche_plans(struct g2d_layer_data *l, int type, const uint8_t *const p[2],
++                         int fd, const uint8_t *base, const uint32_t len[2])
++{
++    memset(l, 0, sizeof(*l));
++    l->fence = -1;
++    l->buffer_type = type;
++    l->num_buffers = 2;
++    for (int i = 0; i < 2; i++) {
++        l->buffer[i].length = len[i];
++        if (type == G2D_BUFTYPE_DMABUF) {
++            l->buffer[i].dmabuf.fd = fd;
++            l->buffer[i].dmabuf.offset = p[i] - base;
++        } else {
++            l->buffer[i].userptr = (unsigned long)p[i];
++        }
++    }
++}
++
++static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
++                       const AVBufferRef *ref_sortie, int entree)
++{
++    ScaleG2DContext *s = ctx->priv;
++    const int bpp_in = in->format == AV_PIX_FMT_P010 ? 2 : 1;
++    const int bpp_out = out->format == AV_PIX_FMT_P010 ? 2 : 1;
++    const uint32_t xs = G2D_SCALE_FACTOR(in->width, out->width);
++    const uint32_t ys = G2D_SCALE_FACTOR(in->height, out->height);
++    const uint32_t mode_in = G2D_FMT_NV12 | (bpp_in == 2 ? G2D_FMT_YCBCR_10BIT : 0);
++    const uint32_t mode_out = G2D_FMT_NV12 | (bpp_out == 2 ? G2D_FMT_YCBCR_10BIT : 0);
++    const int matrice = matrice_image(in);
++    const uint32_t large = (matrice & 1) ? G2D_YCBCRMODE_WIDE : 0;
++    uint32_t tc[G2DSFR_DST_FIELD_COUNT] = { 0 }, sc[G2DSFR_SRC_FIELD_COUNT] = { 0 };
++    struct g2d_layer_data source, *cible;
++    struct g2d_task_data t = { 0 };
++    const uint8_t *plans_in[2] = { in->data[0], in->data[1] };
++    uint32_t len_in[2] = { in->linesize[0] * in->height, in->linesize[1] * (in->height / 2) };
++    const uint8_t *plans_out[2] = { out->data[0], out->data[1] };
++    uint32_t len_out[2] = { out->linesize[0] * out->height, out->linesize[1] * (out->height / 2) };
++    AVBufferRef *copie = NULL;
++    G2DTampon *ts = s->tas >= 0 ? av_buffer_pool_buffer_get_opaque(ref_sortie) : NULL;
++    int mode = -1, pas_in = in->linesize[0], ret = 0;
++    int64_t t0;
++
++    /* réduction au-delà de 1/4 ou agrandissement au-delà de ×8 : swscale */
++    if (xs > G2D_SCALE_FACTOR(4, 1) || ys > G2D_SCALE_FACTOR(4, 1) ||
++        xs < G2D_SCALE_FACTOR(1, 8) || ys < G2D_SCALE_FACTOR(1, 8) ||
++        (in->width | in->height) & 1)
++        return AVERROR(ENOTSUP);
++
++    /* source : expbuf, userptr ou copie */
++    if (in->linesize[0] == in->linesize[1] && in->linesize[0] > 0 &&
++        !(in->linesize[0] % bpp_in) && !((in->linesize[0] / bpp_in) & 1) &&
++        in->linesize[0] / bpp_in <= G2D_MAX_SIZE && entree != ENTREE_COPIE) {
++        const G2DExport *x0 = chercher_export(ctx, in, in->data[0], len_in[0],
++                                              entree != ENTREE_USERPTR);
++        const G2DExport *x1 = x0 ? chercher_export(ctx, in, in->data[1], len_in[1],
++                                                   entree != ENTREE_USERPTR) : NULL;
++
++        if (x0 && x0 == x1 && x0->fd >= 0 && entree != ENTREE_USERPTR) {
++            couche_plans(&source, G2D_BUFTYPE_DMABUF, plans_in, x0->fd, x0->debut, len_in);
++            mode = MODE_EXPBUF;
++        } else if (entree != ENTREE_EXPBUF) {
++            couche_plans(&source, G2D_BUFTYPE_USERPTR, plans_in, -1, NULL, len_in);
++            /* image V4L2 (écrite par le MFC, jamais par le processeur) */
++            if (x0 && x1)
++                source.flags |= G2D_LAYERFLAG_NO_CACHECLEAN;
++            mode = MODE_USERPTR;
++        }
++    }
++    if (mode < 0) {
++        const uint8_t *src[4] = { in->data[0], in->data[1] };
++        int pas_src[4] = { in->linesize[0], in->linesize[1] };
++        uint8_t *dst[4];
++        int pas_dst[4];
++
++        size_t taille;
++
++        s->pas_entree = FFALIGN(in->width * bpp_in, 64);
++        taille = FFALIGN((size_t)s->pas_entree * in->height * 3 / 2, 4096);
++        if (s->pool_entree && taille != s->taille_entree)
++            av_buffer_pool_uninit(&s->pool_entree);
++        s->taille_entree = taille;
++        copie = tampon_pool(s, &s->pool_entree, s->taille_entree);
++        if (!copie)
++            return AVERROR(ENOMEM);
++        dst[0] = copie->data;
++        dst[1] = copie->data + (size_t)s->pas_entree * in->height;
++        pas_dst[0] = pas_dst[1] = s->pas_entree;
++        synchro(copie, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
++        av_image_copy(dst, pas_dst, src, pas_src, in->format, in->width, in->height);
++        synchro(copie, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
++        plans_in[0] = dst[0];
++        plans_in[1] = dst[1];
++        len_in[0] = s->pas_entree * in->height;
++        len_in[1] = s->pas_entree * (in->height / 2);
++        pas_in = s->pas_entree;
++        if (s->tas >= 0)
++            couche_plans(&source, G2D_BUFTYPE_DMABUF, plans_in,
++                         ((G2DTampon *)av_buffer_pool_buffer_get_opaque(copie))->fd,
++                         copie->data, len_in);
++        else
++            couche_plans(&source, G2D_BUFTYPE_USERPTR, plans_in, -1, NULL, len_in);
++        mode = MODE_COPIE;
++    }
++
++    cible = &t.target;
++    if (ts)
++        couche_plans(cible, G2D_BUFTYPE_DMABUF, plans_out, ts->fd, ts->ptr, len_out);
++    else
++        couche_plans(cible, G2D_BUFTYPE_USERPTR, plans_out, -1, NULL, len_out);
++
++    tc[G2DSFR_IMG_STRIDE]    = 0;           /* YCbCr : pas = IMG_WIDTH */
++    tc[G2DSFR_IMG_COLORMODE] = mode_out;
++    tc[G2DSFR_IMG_RIGHT]     = out->width;
++    tc[G2DSFR_IMG_BOTTOM]    = out->height;
++    tc[G2DSFR_IMG_WIDTH]     = out->linesize[0] / bpp_out;
++    tc[G2DSFR_IMG_HEIGHT]    = out->height;
++    tc[G2DSFR_DST_YCBCRMODE] = G2D_YCBCRMODE_OFFX | G2D_YCBCRMODE_OFFY | large |
++                               (s->dither && bpp_in > bpp_out ? G2D_YCBCRMODE_DITHER : 0);
++
++    sc[G2DSFR_IMG_COLORMODE]  = mode_in;
++    sc[G2DSFR_IMG_RIGHT]      = in->width;
++    sc[G2DSFR_IMG_BOTTOM]     = in->height;
++    sc[G2DSFR_IMG_WIDTH]      = pas_in / bpp_in;
++    sc[G2DSFR_IMG_HEIGHT]     = in->height;
++    sc[G2DSFR_SRC_COMMAND]    = G2D_LAYERCMD_VALID | G2D_LAYERCMD_OPAQUE;
++    sc[G2DSFR_SRC_DSTRIGHT]   = out->width;
++    sc[G2DSFR_SRC_DSTBOTTOM]  = out->height;
++    sc[G2DSFR_SRC_XSCALE]     = xs;
++    sc[G2DSFR_SRC_YSCALE]     = ys;
++    if (xs != G2D_SCALE_FACTOR(1, 1) || ys != G2D_SCALE_FACTOR(1, 1))
++        sc[G2DSFR_SRC_SCALECONTROL] = G2D_SCALECONTROL_POLYPHASE;
++    sc[G2DSFR_SRC_ALPHA]      = 0xFFFFFFFF;
++    sc[G2DSFR_SRC_BLEND]      = G2D_BLEND_SRCCOPY;
++    sc[G2DSFR_SRC_YCBCRMODE]  = large;      /* matrice 0 de la source (0x2000) */
++
++    preparer_extra(s, matrice, xs, ys);
++
++    t.num_source = 1;
++    t.source = &source;
++    t.commands.target = tc;
++    t.commands.source[0] = sc;
++    t.commands.extra = s->extra;
++    t.commands.num_extra_regs = s->nb_extra;
++
++    if (ts)
++        synchro(ref_sortie, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
++    t0 = av_gettime_relative();
++    if (ioctl(s->g2d, G2D_IOC_PROCESS, &t) < 0)
++        ret = AVERROR(errno);
++    else if (t.flags & G2D_FLAG_ERROR)
++        ret = AVERROR(EIO);
++    s->ioctl_us += av_gettime_relative() - t0;
++    if (ts) {
++        synchro(ref_sortie, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
++        synchro(ref_sortie, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++        synchro(ref_sortie, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
++    }
++    av_buffer_unref(&copie);
++    if (ret < 0) {
++        av_log(ctx, AV_LOG_WARNING, "G2D (%s) : %s\n", noms_modes[mode], av_err2str(ret));
++        return ret;
++    }
++    s->laptime_us += t.laptime_in_usec;
++    s->nb_images[mode]++;
++    return 0;
++}
++
++static int traiter_logiciel(AVFilterContext *ctx, const AVFrame *in, AVFrame *out)
++{
++    ScaleG2DContext *s = ctx->priv;
++
++    if (!s->sws) {
++        s->sws = sws_alloc_context();
++        if (!s->sws)
++            return AVERROR(ENOMEM);
++        s->sws->flags = SWS_BICUBIC;
++    }
++    s->nb_images[MODE_LOGICIEL]++;
++    return sws_scale_frame(s->sws, out, in);
++}
++
++static int scale_g2d_filter_frame(AVFilterLink *inlink, AVFrame *in)
++{
++    AVFilterContext *ctx = inlink->dst;
++    ScaleG2DContext *s = ctx->priv;
++    AVFilterLink *outlink = ctx->outputs[0];
++    AVFrame *out = NULL;
++    int ret;
++
++    if (!s->logiciel) {
++        AVBufferRef *ref;
++
++        out = av_frame_alloc();
++        if (!out) {
++            ret = AVERROR(ENOMEM);
++            goto fin;
++        }
++        ref = tampon_pool(s, &s->pool_sortie, s->taille_sortie);
++        if (!ref) {
++            ret = AVERROR(ENOMEM);
++            goto fin;
++        }
++        out->buf[0] = ref;
++        out->format = outlink->format;
++        out->width = outlink->w;
++        out->height = outlink->h;
++        out->data[0] = ref->data;
++        out->data[1] = ref->data + (size_t)s->pas_sortie * outlink->h;
++        out->linesize[0] = out->linesize[1] = s->pas_sortie;
++        ret = av_frame_copy_props(out, in);
++        if (ret < 0)
++            goto fin;
++        ret = traiter_g2d(ctx, in, out, ref, s->copie_forcee ? ENTREE_COPIE : s->input);
++        /* refus du chemin sans copie : une seconde chance par copie */
++        if (ret < 0 && ret != AVERROR(ENOTSUP) && s->input == ENTREE_AUTO &&
++            !s->copie_forcee) {
++            ret = traiter_g2d(ctx, in, out, ref, ENTREE_COPIE);
++            if (ret >= 0) {
++                s->copie_forcee = 1;
++                av_log(ctx, AV_LOG_WARNING, "G2D par copie de l'image désormais\n");
++            }
++        }
++        if (ret >= 0)
++            goto envoi;
++        if (!s->fallback)
++            goto fin;
++        if (ret != AVERROR(ENOTSUP)) {
++            av_log(ctx, AV_LOG_WARNING, "repli sur swscale\n");
++            s->logiciel = 1;
++        }
++        av_frame_free(&out);
++    }
++
++    out = ff_get_video_buffer(outlink, outlink->w, outlink->h);
++    if (!out) {
++        ret = AVERROR(ENOMEM);
++        goto fin;
++    }
++    ret = av_frame_copy_props(out, in);
++    if (ret < 0)
++        goto fin;
++    ret = traiter_logiciel(ctx, in, out);
++    if (ret < 0)
++        goto fin;
++
++envoi:
++    if (inlink->sample_aspect_ratio.num)
++        out->sample_aspect_ratio = outlink->sample_aspect_ratio;
++    av_frame_free(&in);
++    return ff_filter_frame(outlink, out);
++
++fin:
++    av_frame_free(&out);
++    av_frame_free(&in);
++    return ret;
++}
++
++#define OFFSET(x) offsetof(ScaleG2DContext, x)
++#define FLAGS (AV_OPT_FLAG_FILTERING_PARAM | AV_OPT_FLAG_VIDEO_PARAM)
++static const AVOption scale_g2d_options[] = {
++    { "w", "largeur de sortie", OFFSET(w_expr), AV_OPT_TYPE_STRING, { .str = "iw" }, .flags = FLAGS },
++    { "h", "hauteur de sortie", OFFSET(h_expr), AV_OPT_TYPE_STRING, { .str = "ih" }, .flags = FLAGS },
++    { "format", "format de sortie (nv12, p010)", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT,
++      { .i64 = AV_PIX_FMT_NONE }, AV_PIX_FMT_NONE, INT_MAX, .flags = FLAGS },
++    { "quality", "filtre polyphasé : 0 = choix de libacryl, < 0 plus doux, > 0 plus net",
++      OFFSET(quality), AV_OPT_TYPE_INT, { .i64 = 0 }, -5, 5, FLAGS },
++    { "dither", "tramage en réduction 10 -> 8 bits", OFFSET(dither), AV_OPT_TYPE_BOOL,
++      { .i64 = 0 }, 0, 1, FLAGS },
++    { "input", "tampon d'entrée", OFFSET(input), AV_OPT_TYPE_INT,
++      { .i64 = ENTREE_AUTO }, ENTREE_AUTO, ENTREE_COPIE, FLAGS, .unit = "input" },
++        { "auto",    "expbuf, sinon userptr, sinon copie", 0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_AUTO },    0, 0, FLAGS, .unit = "input" },
++        { "expbuf",  "dma-buf exporté du décodeur V4L2",   0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_EXPBUF },  0, 0, FLAGS, .unit = "input" },
++        { "userptr", "adresses de l'image (USERPTR)",      0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_USERPTR }, 0, 0, FLAGS, .unit = "input" },
++        { "copy",    "copie dans un dma-buf",              0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_COPIE },   0, 0, FLAGS, .unit = "input" },
++    { "fallback", "swscale si le G2D est absent ou échoue", OFFSET(fallback), AV_OPT_TYPE_BOOL,
++      { .i64 = 1 }, 0, 1, FLAGS },
++    { NULL }
++};
++
++AVFILTER_DEFINE_CLASS(scale_g2d);
++
++static const AVFilterPad scale_g2d_inputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .filter_frame = scale_g2d_filter_frame,
++    },
++};
++
++static const AVFilterPad scale_g2d_outputs[] = {
++    {
++        .name         = "default",
++        .type         = AVMEDIA_TYPE_VIDEO,
++        .config_props = scale_g2d_config_output,
++    },
++};
++
++const FFFilter ff_vf_scale_g2d = {
++    .p.name        = "scale_g2d",
++    .p.description = NULL_IF_CONFIG_SMALL("Mise à l'échelle NV12/P010 par le G2D Samsung (gs101)."),
++    .p.priv_class  = &scale_g2d_class,
++    .priv_size     = sizeof(ScaleG2DContext),
++    .init          = scale_g2d_init,
++    .uninit        = scale_g2d_uninit,
++    FILTER_INPUTS(scale_g2d_inputs),
++    FILTER_OUTPUTS(scale_g2d_outputs),
++    FILTER_QUERY_FUNC2(query_formats),
++};
+-- 
+2.47.3
+

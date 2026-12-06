@@ -1,0 +1,38 @@
+--- a/configure
++++ b/configure
+@@ -4306,6 +4306,7 @@
+ scale_vaapi_filter_deps="vaapi"
+ scale_vt_filter_deps="videotoolbox VTPixelTransferSessionCreate"
+ scale_vulkan_filter_deps="vulkan spirv_compiler swscale"
++tonemap_protoflix_vulkan_filter_deps="vulkan spirv_compiler"
+ vpp_qsv_filter_deps="libmfx"
+ vpp_qsv_filter_select="qsvvpp"
+ xfade_opencl_filter_deps="opencl"
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -544,6 +544,7 @@
+                                                 cuda/load_helper.o colorspace.o
+ OBJS-$(CONFIG_TONEMAP_OPENCL_FILTER)         += vf_tonemap_opencl.o opencl.o \
+                                                 opencl/tonemap.o opencl/colorspace_common.o
++OBJS-$(CONFIG_TONEMAP_PROTOFLIX_VULKAN_FILTER) += vf_tonemap_protoflix_vulkan.o vulkan.o vulkan_filter.o colorspace.o
+ OBJS-$(CONFIG_TONEMAP_VAAPI_FILTER)          += vf_tonemap_vaapi.o vaapi_vpp.o
+ OBJS-$(CONFIG_TPAD_FILTER)                   += vf_tpad.o
+ OBJS-$(CONFIG_TRANSPOSE_FILTER)              += vf_transpose.o
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -510,6 +510,7 @@
+ extern const FFFilter ff_vf_tonemap;
+ extern const FFFilter ff_vf_tonemap_protoflix;
+ extern const FFFilter ff_vf_tonemap_protoflix_cuda;
++extern const FFFilter ff_vf_tonemap_protoflix_vulkan;
+ extern const FFFilter ff_vf_tonemap_opencl;
+ extern const FFFilter ff_vf_tonemap_vaapi;
+ extern const FFFilter ff_vf_tpad;
+--- a/libavfilter/vulkan/Makefile
++++ b/libavfilter/vulkan/Makefile
+@@ -21,3 +21,5 @@
+                                         vulkan/nlmeans_vertical.comp.spv.o \
+                                         vulkan/nlmeans_weights.comp.spv.o \
+                                         vulkan/nlmeans_denoise.comp.spv.o
++OBJS-$(CONFIG_TONEMAP_PROTOFLIX_VULKAN_FILTER) += vulkan/tonemap_protoflix_map.comp.spv.o \
++                                                  vulkan/tonemap_protoflix_measure.comp.spv.o

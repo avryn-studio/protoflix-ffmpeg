@@ -1,0 +1,28 @@
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -205,6 +205,7 @@
+                                           $(if $(!CONFIG_HARDCODED_TABLES), cbrt_tablegen_common.o)
+ OBJS-$(CONFIG_AAC_ENCODER)             += aacenc.o aaccoder.o aacenctab.o    \
+                                           aacpsy.o aactab.o aacencdsp.o \
++                                          aacenc_trellis_protoflix.o \
+                                           aacenc_is.o \
+                                           aacenc_tns.o \
+                                           psymodel.o kbdwin.o \
+--- a/libavcodec/aacencdsp.c
++++ b/libavcodec/aacencdsp.c
+@@ -88,4 +88,5 @@
+ #elif ARCH_AARCH64
+     ff_aacenc_dsp_init_aarch64(s);
+ #endif
++    ff_aacenc_dsp_init_protoflix(s);
+ }
+--- a/libavcodec/aacencdsp.h
++++ b/libavcodec/aacencdsp.h
+@@ -36,5 +36,7 @@
+ void ff_aacenc_dsp_init_riscv(AACEncDSPContext *s);
+ void ff_aacenc_dsp_init_x86(AACEncDSPContext *s);
+ void ff_aacenc_dsp_init_aarch64(AACEncDSPContext *s);
++/* ProtoFlix: the nmr trellis step in vectors (aacenc_trellis_protoflix.c). */
++void ff_aacenc_dsp_init_protoflix(AACEncDSPContext *s);
+ 
+ #endif

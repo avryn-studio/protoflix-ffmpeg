@@ -1,0 +1,99 @@
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -714,7 +714,7 @@
+ }
+ 
+ void ff_aac_pool_run(AACPool *p, void (*fn)(void *priv, int job, int thread),
+-                     void *priv, int nb_jobs)
++                     void *priv, int nb_jobs, int wake)
+ {
+     uint64_t v;
+ 
+@@ -727,10 +727,12 @@
+     p->priv = priv;
+     atomic_store_explicit(&p->done, 0, memory_order_relaxed);
+     atomic_store_explicit(&p->work, v, memory_order_release);
+-    pthread_mutex_lock(&p->mutex);
+-    if (p->sleepers)
+-        pthread_cond_broadcast(&p->work_cond);
+-    pthread_mutex_unlock(&p->mutex);
++    if (wake) {
++        pthread_mutex_lock(&p->mutex);
++        if (p->sleepers)
++            pthread_cond_broadcast(&p->work_cond);
++        pthread_mutex_unlock(&p->mutex);
++    }
+ 
+     pool_jobs(p, v, 0);
+ 
+@@ -756,7 +758,7 @@
+ static av_cold void aac_pool_free(AACPool **pp) { }
+ static av_cold int aac_pool_init(AACPool **pp, int nb_threads) { return AVERROR(ENOSYS); }
+ void ff_aac_pool_run(AACPool *p, void (*fn)(void *priv, int job, int thread),
+-                     void *priv, int nb_jobs)
++                     void *priv, int nb_jobs, int wake)
+ {
+     for (int i = 0; i < nb_jobs; i++)
+         fn(priv, i, 0);
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -162,10 +162,11 @@
+ 
+ void ff_aac_coder_init_tables(void);
+ /* ProtoFlix: the threads of the band curves (aacenc.c): runs fn(priv, job,
+- * thread) for job in [0, nb_jobs), the calling thread included (thread 0) */
++ * thread) for job in [0, nb_jobs), the calling thread included (thread 0);
++ * wake = 0: only the helpers still waiting for work take part */
+ typedef struct AACPool AACPool;
+ void ff_aac_pool_run(AACPool *p, void (*fn)(void *priv, int job, int thread),
+-                     void *priv, int nb_jobs);
++                     void *priv, int nb_jobs, int wake);
+ 
+ typedef struct AACQuantizeBandCostCacheEntry {
+     float rd;
+--- a/libavcodec/aaccoder_nmr.h
++++ b/libavcodec/aaccoder_nmr.h
+@@ -341,7 +341,7 @@
+ {
+     if (s->nmr_pool && n > 1) {
+         s->nmr_curve_work = jobs;
+-        ff_aac_pool_run(s->nmr_pool, nmr_curve_worker, s, n);
++        ff_aac_pool_run(s->nmr_pool, nmr_curve_worker, s, n, 1);
+     } else {
+         for (int i = 0; i < n; i++)
+             nmr_curve_job(s, &jobs[i]);
+@@ -638,10 +638,34 @@
+     return tot;
+ }
+ 
++/* ProtoFlix (0029): the two trellises of a pair at one lambda are
++ * independent; a helper thread that is still waiting for work takes the
++ * second one, else the encoder thread runs both (no thread is woken). */
++typedef struct NMREvalWork {
++    AACEncContext *s;
++    NMRSlot *const *sl;
++    int step;
++    float lam;
++    int bits[2];
++} NMREvalWork;
++
++static void nmr_eval_worker(void *priv, int job, int thread)
++{
++    NMREvalWork *w = priv;
++    NMRSlot *t = w->sl[job];
++    nmr_solve(w->s, w->s->nmr->nd[t->si], w->s->nmr->nb[t->si], t->blo, t->bnc, w->step,
++              t->act, t->nact, 0, t->chosen, w->lam, w->lam, 1, &w->bits[job]);
++}
++
+ /* Run every slot's trellis at one fixed lambda; returns the pooled bits. */
+ static int nmr_eval_slots(AACEncContext *s, NMRSlot *const *sl, int nsl, int step, float lam)
+ {
+     int total = 0;
++    if (nsl == 2 && s->nmr_pool && sl[0]->nact && sl[1]->nact) {
++        NMREvalWork w = { s, sl, step, lam };
++        ff_aac_pool_run(s->nmr_pool, nmr_eval_worker, &w, 2, 0);
++        return w.bits[0] + w.bits[1];
++    }
+     for (int k = 0; k < nsl; k++) {
+         NMRSlot *t = sl[k];
+         int bits;

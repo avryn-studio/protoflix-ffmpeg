@@ -1,0 +1,207 @@
+--- a/libavfilter/vf_scale_cuda.c
++++ b/libavfilter/vf_scale_cuda.c
+@@ -124,6 +124,7 @@
+     CUdeviceptr offsets; ///< int[dst_size]
+     int filter_size;
+     int dst_size;
++    int span_x;         ///< ProtoFlix (0095): texels a block of BLOCKX outputs reads; 0: no tiles
+ } CUDAScaleFilter;
+ 
+ typedef struct CUDATex {
+@@ -211,6 +212,9 @@
+     CUfunction  cu_func_out_uv[2];
+     CUfunction  cu_func_tmp;
+     CUfunction  cu_func_tmp_uv;
++    /* ProtoFlix (0095): the same pass in tiles, where the module has it */
++    CUfunction  cu_func_tiled_tmp, cu_func_tiled_tmp_uv;
++    int         tiled;
+     CUfunction  cu_func_tmp_v;      ///< vertical float pass before RGB->YUV
+     CUfunction  cu_func_conv;       ///< conversion with a float RGB side
+     CUfunction  cu_func_conv_uv;
+@@ -910,6 +914,17 @@
+             if (ret < 0)
+                 goto unsupported;
+         }
++
++        /* ProtoFlix (0095): only where both planes have their tiled kernel. */
++        s->cu_func_tiled_tmp = s->cu_func_tiled_tmp_uv = NULL;
++        if (s->tiled && s->interp_algo == INTERP_ALGO_LANCZOS && s->in_planes == 2) {
++            snprintf(buf, sizeof(buf), "Subsample_Tiled_float_h_%s", in_fmt_name);
++            if (cu->cuModuleGetFunction(&s->cu_func_tiled_tmp, s->cu_module, buf) != CUDA_SUCCESS)
++                s->cu_func_tiled_tmp = NULL;
++            snprintf(buf, sizeof(buf), "Subsample_Tiled_float_h_%s_uv", in_fmt_name);
++            if (cu->cuModuleGetFunction(&s->cu_func_tiled_tmp_uv, s->cu_module, buf) != CUDA_SUCCESS)
++                s->cu_func_tiled_tmp = s->cu_func_tiled_tmp_uv = NULL;
++        }
+     } else {
+         s->interp_use_linear = fixed_use_linear;
+         s->interp_as_integer = fixed_as_integer;
+@@ -1042,6 +1057,18 @@
+     f->filter_size = weights->filter_size;
+     f->dst_size    = dst_size;
+ 
++    /* ProtoFlix (0095): the texels a block of outputs shares, if the
++     * offsets never decrease (a tile starts at its first output's). */
++    f->span_x = 0;
++    {
++        int ok = 1;
++        for (int i = 1; i < dst_size; i++)
++            ok &= weights->offsets[i] >= weights->offsets[i - 1];
++        for (int b = 0; ok && b < dst_size; b += BLOCKX)
++            f->span_x = FFMAX(f->span_x, weights->offsets[FFMIN(b + BLOCKX, dst_size) - 1] -
++                                         weights->offsets[b] + f->filter_size);
++    }
++
+     const size_t weights_size = weights->num_weights * sizeof(*tmp);
+     ret = CHECK_CU(cu->cuMemAlloc(&f->weights, weights_size));
+     if (ret < 0)
+@@ -1701,10 +1728,27 @@
+     }
+ 
+     void *args[] = { &params };
++    unsigned int shared = 0;
++
++    /* ProtoFlix (0095): the tiled kernel, if this pass has one and its tile
++     * fits in 48 KiB: BLOCKY rows of span_x texels and the block's weights;
++     * a float for the luma, two for the interleaved chroma. */
++    {
++        CUfunction tiled = NULL;
++        size_t bytes = 0;
++        if (s->tiled && func && func == s->cu_func_tmp && s->cu_func_tiled_tmp && filter->span_x)
++            tiled = s->cu_func_tiled_tmp,      bytes = ((size_t)BLOCKY * filter->span_x + BLOCKX * (filter->filter_size | 1)) * 4;
++        else if (s->tiled && func && func == s->cu_func_tmp_uv && s->cu_func_tiled_tmp_uv && filter->span_x)
++            tiled = s->cu_func_tiled_tmp_uv,   bytes = ((size_t)2 * BLOCKY * filter->span_x + BLOCKX * (filter->filter_size | 1)) * 4;
++        if (tiled && bytes <= 48 * 1024) {
++            func   = tiled;
++            shared = bytes;
++        }
++    }
+ 
+     return CHECK_CU(cu->cuLaunchKernel(func,
+                                        DIV_UP(dst_width, BLOCKX), DIV_UP(dst_height, BLOCKY), 1,
+-                                       BLOCKX, BLOCKY, 1, 0, s->cu_stream, args, NULL));
++                                       BLOCKX, BLOCKY, 1, shared, s->cu_stream, args, NULL));
+ }
+ 
+ static int cudascale_run_pass(AVFilterContext *ctx, const CUDAScalePass *pass,
+@@ -1946,6 +1990,7 @@
+         { "bilinear", "bilinear", 0, AV_OPT_TYPE_CONST, { .i64 = INTERP_ALGO_BILINEAR }, 0, 0, FLAGS, .unit = "interp_algo" },
+         { "bicubic",  "bicubic",  0, AV_OPT_TYPE_CONST, { .i64 = INTERP_ALGO_BICUBIC  }, 0, 0, FLAGS, .unit = "interp_algo" },
+         { "lanczos",  "lanczos",  0, AV_OPT_TYPE_CONST, { .i64 = INTERP_ALGO_LANCZOS  }, 0, 0, FLAGS, .unit = "interp_algo" },
++    { "tiled", "horizontal generic pass in tiles where they fit (0: as FFmpeg, for comparisons)", OFFSET(tiled), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+     { "format", "Output video pixel format", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, INT_MIN, INT_MAX, .flags=FLAGS },
+     { "passthrough", "Do not process frames at all if parameters match", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+     { "use_filters", "Use generic filters instead of fixed function kernels", OFFSET(use_filters_opt), AV_OPT_TYPE_INT, { .i64 = -1 }, -1, 1, FLAGS, .unit = "use_filters" },
+--- a/libavfilter/vf_scale_cuda.cu
++++ b/libavfilter/vf_scale_cuda.cu
+@@ -1720,6 +1720,91 @@
+         (const int*) params.offsets,                    \
+         params.filter_size);
+ 
++
++/*
++ * ProtoFlix (0095): the horizontal pass of the generic (Lanczos...) scale
++ * in tiles. A block first reads, by the same tex2D at the same coordinates,
++ * every texel its outputs share; each output then sums its taps from shared
++ * memory, the same weights in the same order as Subsample_GenericFloat: the
++ * same floats. The texture unit was the bottleneck: at 2:1 with Lanczos,
++ * each texel was fetched by 6 outputs, 12 fetches per output. The tile's
++ * origin is the first output's offset (offsets never decrease; the host
++ * checks), its size fits the dynamic shared memory the host gives (else the
++ * plain kernel runs). Blocks are BLOCKX x BLOCKY threads, 32 x 16
++ * (vf_scale_cuda.c). The vertical pass in tiles gained nothing at 2:1
++ * (engine/ffmpeg/README.md).
++ */
++/* FFmpeg builds with clang and compat/cuda, without these names. */
++extern __attribute__((shared)) float4 pf_smem[];
++#define pf_syncthreads() __nvvm_bar_sync(0)
++
++/*
++ * Horizontal: BLOCKY rows of span texels from the first output's offset, then
++ * the block's weights, a row per output at an odd pitch (no bank conflicts).
++ * An interleaved chroma texel is kept as two float rows, U then V, which
++ * halves the conflicts of outputs reading two texels apart. The sum is
++ * Subsample_GenericFloat's, component by component.
++ */
++__device__ static inline int pf_span_h(const CUDAScaleKernelParams &params)
++{
++    const int *offsets = (const int *)params.offsets;
++    const int x0 = blockIdx.x * blockDim.x;
++    const int xl = min(x0 + (int)blockDim.x, params.dst_width) - 1;
++    return offsets[xl] - offsets[x0] + params.filter_size;
++}
++
++template<int CH>
++__device__ static inline void pf_tiled_h(const CUDAScaleKernelParams &params, int plane)
++{
++    const int *offsets = (const int *)params.offsets;
++    const float *weights = (const float *)params.weights;
++    const int fs = params.filter_size, wp = fs | 1;
++    const int x0 = blockIdx.x * blockDim.x, y0 = blockIdx.y * blockDim.y;
++    const int org = offsets[x0], span = pf_span_h(params);
++    const int rows = blockDim.y;
++    float *tile = (float *)pf_smem;                 /* CH planes of rows x span */
++    float *wsh  = tile + CH * rows * span;          /* blockDim.x x wp */
++    const int nw = (min(x0 + (int)blockDim.x, params.dst_width) - x0) * fs;
++    const int tid = threadIdx.y * blockDim.x + threadIdx.x;
++
++    for (int i = threadIdx.x; i < span; i += blockDim.x) {
++        const float cx = 0.5f + params.src_left + (org + i);
++        const float cy = 0.5f + params.src_top  + (y0 + (int)threadIdx.y);
++        if (CH == 1) {
++            tile[threadIdx.y * span + i] = tex2D<float>(params.src_tex[plane], cx, cy);
++        } else {
++            float2 v = tex2D<float2>(params.src_tex[plane], cx, cy);
++            tile[threadIdx.y * span + i]          = v.x;
++            tile[(rows + threadIdx.y) * span + i] = v.y;
++        }
++    }
++    for (int k = tid; k < nw; k += blockDim.x * blockDim.y) {
++        const int o = k / fs;
++        wsh[o * wp + (k - o * fs)] = weights[x0 * fs + k];
++    }
++    pf_syncthreads();
++
++    const int xo = x0 + threadIdx.x, yo = y0 + threadIdx.y;
++    if (yo >= params.dst_height || xo >= params.dst_width)
++        return;
++    const float *w = wsh + threadIdx.x * wp;
++    const float *t = tile + threadIdx.y * span + (offsets[xo] - org);
++    if (CH == 1) {
++        float sum = 0.0f;
++        for (int i = 0; i < fs; i++)
++            sum += t[i] * w[i];
++        ((float *)((char *)params.dst[0] + yo * params.dst_pitch))[xo] = sum;
++    } else {
++        const float *tv = t + rows * span;
++        float2 sum = make_float2(0.0f, 0.0f);
++        for (int i = 0; i < fs; i++) {
++            sum.x += t[i]  * w[i];
++            sum.y += tv[i] * w[i];
++        }
++        ((float2 *)((char *)params.dst[1] + yo * params.dst_pitch))[xo] = sum;
++    }
++}
++
+ extern "C" {
+ 
+ #define NEAREST_KERNEL(C, S) \
+@@ -2200,4 +2285,18 @@
+ CONV_FLOAT_FROM_RGB(rgba, 1)
+ CONV_FLOAT_FROM_RGB(bgr0, 2)
+ CONV_FLOAT_FROM_RGB(rgb0, 3)
++
++/* ProtoFlix (0095): the horizontal pass in tiles, NV12 and P010. */
++#define PF_TILED_FLOAT_H(C)                                                   \
++    __global__ void Subsample_Tiled_float_h_##C(CUDAScaleKernelParams params) \
++    {                                                                         \
++        pf_tiled_h<1>(params, 0);                                             \
++    }                                                                         \
++    __global__ void Subsample_Tiled_float_h_##C##_uv(CUDAScaleKernelParams params) \
++    {                                                                         \
++        pf_tiled_h<2>(params, 1);                                             \
++    }
++
++PF_TILED_FLOAT_H(semiplanar8)
++PF_TILED_FLOAT_H(semiplanar10)
+ }

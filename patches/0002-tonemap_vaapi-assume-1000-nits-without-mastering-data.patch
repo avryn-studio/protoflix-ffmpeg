@@ -1,0 +1,25 @@
+--- a/libavfilter/vf_tonemap_vaapi.c
++++ b/libavfilter/vf_tonemap_vaapi.c
+@@ -122,8 +122,20 @@
+                    ctx->in_metadata.white_point_y);
+         }
+     } else {
+-        av_log(avctx, AV_LOG_ERROR, "No mastering display data from input\n");
+-        return AVERROR(EINVAL);
++        /* ProtoFlix: many HDR10 films say nothing of their mastering display.
++         * Map them as a BT.2020 display of 1000 nits, as the processor's
++         * filters assume, rather than refusing them. */
++        av_log(avctx, AV_LOG_DEBUG, "No mastering display data from input, assuming 1000 nits\n");
++        ctx->in_metadata.max_display_mastering_luminance = 1000 * 10000;
++        ctx->in_metadata.min_display_mastering_luminance = 50;
++        ctx->in_metadata.display_primaries_x[0] = 8500;   /* green */
++        ctx->in_metadata.display_primaries_y[0] = 39850;
++        ctx->in_metadata.display_primaries_x[1] = 6550;   /* blue */
++        ctx->in_metadata.display_primaries_y[1] = 2300;
++        ctx->in_metadata.display_primaries_x[2] = 35400;  /* red */
++        ctx->in_metadata.display_primaries_y[2] = 14600;
++        ctx->in_metadata.white_point_x = 15635;
++        ctx->in_metadata.white_point_y = 16450;
+     }
+ 
+     ctx->src_light = av_frame_get_side_data(input_frame,

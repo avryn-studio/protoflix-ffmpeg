@@ -1,0 +1,19 @@
+--- a/libavcodec/imc.c
++++ b/libavcodec/imc.c
+@@ -205,6 +205,16 @@
+         avctx->ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
+     }
+
++    /* ProtoFlix: both come from the container (WAVEFORMATEX). Without a rate
++     * or a channel, every frame was refused by decode.c as invalid, "This is
++     * a bug" and AVERROR_BUG; IAC also derives its tables from the rate
++     * (found by tools/target_dec_fuzzer.c). */
++    if (avctx->sample_rate <= 0 || avctx->ch_layout.nb_channels < 1) {
++        av_log(avctx, AV_LOG_ERROR, "invalid sample rate (%d) or channel count (%d)\n",
++               avctx->sample_rate, avctx->ch_layout.nb_channels);
++        return AVERROR_INVALIDDATA;
++    }
++
+     if (avctx->ch_layout.nb_channels > 2) {
+         avpriv_request_sample(avctx, "Number of channels > 2");
+         return AVERROR_PATCHWELCOME;

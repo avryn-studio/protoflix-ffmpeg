@@ -1,0 +1,20 @@
+--- a/libavutil/hwcontext_cuda.c
++++ b/libavutil/hwcontext_cuda.c
+@@ -824,6 +824,17 @@
+         if (ret < 0)
+             return ret;
+ 
++        /*
++         * ProtoFlix (0096): no stack reserved up front. A new context sets
++         * aside 1 KiB of stack for every thread the card can run at once, 24
++         * MiB on an RTX 3050 (20 SMs of 1536 threads), and keeps it. The
++         * driver grows it at the launch of a kernel that needs more: the scale
++         * kernels need none, the tone kernel 72 bytes. Only in a context of
++         * our own: the primary context is shared, a current one is the
++         * caller's. Should the driver refuse, the context stays as it was.
++         */
++        cu->cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 0);
++
+         CHECK_CU(cu->cuCtxPopCurrent(&dummy));
+     }
+ 

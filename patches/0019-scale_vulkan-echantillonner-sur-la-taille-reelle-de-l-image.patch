@@ -1,0 +1,17 @@
+--- a/libavfilter/vulkan/scale.comp.glsl
++++ b/libavfilter/vulkan/scale.comp.glsl
+@@ -93,8 +93,12 @@
+ void main()
+ {
+     ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+-    vec2 c_r = vec2(crop_w, crop_h) / in_dims;
+-    vec2 c_o = vec2(crop_x, crop_y) / in_dims;
++    /* The sampler's coordinates span the image as allocated, which a
++     * decoder aligns (3840x1600 for a 3836x1596 film), not the frame's own
++     * size: the crop is a share of the former. */
++    vec2 dims = vec2(textureSize(input_img[0], 0));
++    vec2 c_r = vec2(crop_w, crop_h) / dims;
++    vec2 c_o = vec2(crop_x, crop_y) / dims;
+ 
+     if (mode == MODE_COPY) {
+         for (int i = 0; i < nb_planes; i++) {

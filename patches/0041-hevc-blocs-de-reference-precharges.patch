@@ -1,0 +1,71 @@
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -2103,6 +2103,57 @@
+     }
+ }
+ 
++/*
++ * ProtoFlix: the rows of a reference block are a frame stride apart, each
++ * in its own page in 4K, where the hardware prefetchers do not follow.
++ * Asking for every cache line of the block (filter taps included) before
++ * the interpolation lets the misses overlap: luma first, then chroma, which
++ * is read only after the luma filter. No effect on the decoded samples.
++ * Each cache line once (aligned), and blocks of 16x16 or more only: a smaller
++ * one's reference is mostly in the cache already, its neighbours' having been
++ * read, and asking cost more than it saved (2026-12-01: Heart, 8 bits, 1.3 to
++ * 2.5 % less processor on a Ryzen 5600H and an N100, Forrest unchanged).
++ */
++static void hevc_prefetch_plane(const HEVCContext *s, const uint8_t *base, ptrdiff_t stride,
++                                int x, int y, int w, int h, int pic_w, int pic_h, int sh)
++{
++    const uint8_t *p;
++    int bytes;
++
++    x = av_clip(x, 0, pic_w - 1);
++    y = av_clip(y, 0, pic_h - 1);
++    w = FFMIN(w, pic_w - x);
++    h = FFMIN(h, pic_h - y);
++    if (w <= 0 || h <= 0)
++        return;
++    p     = base + y * stride + (x << sh);
++    bytes = w << sh;
++    for (uintptr_t l = (uintptr_t)p & ~(uintptr_t)63; l <= ((uintptr_t)p + bytes - 1); l += 64)
++        s->vdsp.prefetch((const uint8_t *)l, stride, h);
++}
++
++static void hevc_prefetch_ref(const HEVCContext *s, const HEVCSPS *sps, const AVFrame *ref,
++                              const Mv *mv, int x0, int y0, int w, int h)
++{
++    int sh = sps->pixel_shift;
++
++    if (w < 16 || h < 16)
++        return;
++    hevc_prefetch_plane(s, ref->data[0], ref->linesize[0],
++                        x0 + (mv->x >> 2) - QPEL_EXTRA_BEFORE, y0 + (mv->y >> 2) - QPEL_EXTRA_BEFORE,
++                        w + QPEL_EXTRA, h + QPEL_EXTRA, sps->width, sps->height, sh);
++    if (sps->chroma_format_idc) {
++        int hs = sps->hshift[1], vs = sps->vshift[1];
++        int xc = (x0 >> hs) + (mv->x >> (2 + hs)) - EPEL_EXTRA_BEFORE;
++        int yc = (y0 >> vs) + (mv->y >> (2 + vs)) - EPEL_EXTRA_BEFORE;
++        int wc = (w >> hs) + EPEL_EXTRA, hc = (h >> vs) + EPEL_EXTRA;
++        int pw = sps->width >> hs, ph = sps->height >> vs;
++
++        hevc_prefetch_plane(s, ref->data[1], ref->linesize[1], xc, yc, wc, hc, pw, ph, sh);
++        hevc_prefetch_plane(s, ref->data[2], ref->linesize[2], xc, yc, wc, hc, pw, ph, sh);
++    }
++}
++
+ static void hevc_luma_mv_mvp_mode(HEVCLocalContext *lc,
+                                   const HEVCPPS *pps, const HEVCSPS *sps,
+                                   int x0, int y0, int nPbW,
+@@ -2217,6 +2268,10 @@
+             return;
+         hevc_await_progress(s, ref1, &current_mv.mv[1], y0, nPbH);
+     }
++    if (ref0)
++        hevc_prefetch_ref(s, sps, ref0->f, &current_mv.mv[0], x0, y0, nPbW, nPbH);
++    if (ref1)
++        hevc_prefetch_ref(s, sps, ref1->f, &current_mv.mv[1], x0, y0, nPbW, nPbH);
+ 
+     if (current_mv.pred_flag == PF_L0) {
+         int x0_c = x0 >> sps->hshift[1];

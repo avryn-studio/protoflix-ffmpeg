@@ -1,0 +1,16 @@
+--- a/libavformat/smacker.c
++++ b/libavformat/smacker.c
+@@ -222,6 +222,13 @@
+     pos = 0;
+     for (i = 0; i < smk->frames; i++) {
+         smk->frm_size[i] = avio_rl32(pb);
++        /* ProtoFlix: the header may announce 16 million frames in a file of
++         * a few bytes; the table was then read past the end, one index entry
++         * per frame (seconds and hundreds of MB; found by
++         * tools/target_dem_fuzzer.c). */
++        if (avio_feof(pb))
++            return AVERROR_INVALIDDATA;
++
+         if ((ret = av_add_index_entry(st, pos, i, smk->frm_size[i], 0,
+                                       (i == 0 || (smk->frm_size[i] & 1)) ? AVINDEX_KEYFRAME : 0)) < 0)
+             return ret;

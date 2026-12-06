@@ -1,0 +1,1552 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Mon, 12 Oct 2026 18:00:00 +0200
+Subject: [PATCH] =?UTF-8?q?avcodec:=20d=C3=A9codeur=20av1=5Fbigocean=20(Bi?=
+ =?UTF-8?q?gOcean=20du=20Tensor=20G1=20par=20p6-av1d)?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Décodeur AV1 matériel du Pixel 6 : le bloc BigOcean (gs101) n'a pas
+d'interface V4L2 et ses registres sont calculés par une bibliothèque
+fermée bionic ; le démon p6-av1d de Pixel Server
+(pixel-server-bigocean-gs101) la pilote dans un chroot. Ce décodeur lui
+parle par un socket Unix SOCK_SEQPACKET (protocole 2) : paquets AV1
+(unités temporelles) écrits dans des dma-buf d'entrée partagés, images
+NV12 ou P010 rendues dans des dma-buf (SCM_RIGHTS, une fois par tampon),
+projetées ici sans copie et signalées par AV_FRAME_DATA_PIXELSERVER_DMABUF
+(scale_g2d les donne au G2D tel quel). Chaque image est rendue au démon à
+sa libération ; la connexion vit jusqu'à la dernière image.
+
+Plusieurs paquets en vol (un tampon d'entrée chacun, 3 par défaut) : le
+paquet suivant est écrit et ses caches nettoyés pendant que le bloc
+décode le précédent ; l'invalidation des caches des images pour le
+processeur se fait ici aussi, hors du chemin du bloc (et pas du tout
+avec bigocean_cpu=0, quand seul le G2D lit les images). 4K 10 bits :
+117 i/s au lieu de 84.
+
+Repli : démon absent, session refusée (occupé, autre version) ou démon
+disparu en cours de route (socket fermé, 15 s sans réponse) : le
+décodage continue avec libdav1d dans ce décodeur. Les paquets depuis la
+dernière image clé sont gardés (64 Mio au plus) et rejoués ; les images
+déjà sorties sont écartées, la suite est identique à celle de dav1d. Les
+images de libdav1d sont converties en NV12/P010.
+
+Retour au bloc : sous libdav1d (repli, ou démon absent à l'ouverture),
+à chaque image clé (2 s au moins entre deux essais) une nouvelle session
+est demandée au démon ; s'il répond, libdav1d est vidé (ses images
+sortent toutes), puis l'image clé et la suite repartent par le bloc. Une
+image clé AV1 remet à zéro toutes les références : la sortie reste
+identique à celle de dav1d (démon redémarré deux fois pendant un
+décodage : 797 images, 0 différence). Le premier paquet d'une session
+reçoit l'entête de séquence de l'extradata s'il ne le porte pas.
+
+Métadonnées HDR10 lues dans les OBU de métadonnées du flux (HDR CLL,
+HDR MDCV) et jointes aux images, sauf si le conteneur les donne.
+
+Options : bigocean_socket (défaut
+/run/pixel-server/bigocean/p6-av1d.sock), bigocean_ips (images/s
+déclarées au pilote : fréquence du bloc ; défaut : celles du flux),
+bigocean_vol (paquets en vol), bigocean_cpu (préparer les images pour
+le processeur, défaut 1), bigocean_repli (libdav1d, défaut 1),
+bigocean_retour (revenir au bloc après un repli, défaut 1).
+Placé après libdav1d et av1 dans allcodecs.c : jamais choisi sans
+-c:v av1_bigocean.
+
+Ce qui vient du démon n'est pas cru sur parole (audit V1, zone 12) : le
+socket doit être tenu par root ou par notre compte (SO_PEERCRED) ; un
+tampon d'entrée est demandé à la taille du paquet plus sa marge de
+64 octets, et refusé s'il revient plus petit ; la géométrie des images
+(largeur, hauteur, pas, décalage du chroma) doit tenir dans la
+projection ; chaque projection d'image vit dans un AVBufferRef que les
+images sorties gardent, de sorte qu'un tampon remplacé par le démon
+n'est démonté qu'après la dernière image qui le lit.
+
+Les lectures des images par le processeur sont précédées d'un
+DMA_BUF_SYNC_START (lecture), sans END à la libération : l'END ne ferait
+qu'une passe de cache de plus par image 4K, sur le chemin chaud, pour la
+seule cohérence des pixels de ce dma-buf. Rien ne sort du tampon et le
+tas système n'en dépend pas (audit V1, zone 12, accepté).
+---
+ configure                 |    1 +
+ libavcodec/Makefile       |    1 +
+ libavcodec/allcodecs.c    |    1 +
+ libavcodec/bigocean_av1.c | 1433 +++++++++++++++++++++++++++++++++++++
+ 4 files changed, 1436 insertions(+)
+ create mode 100644 libavcodec/bigocean_av1.c
+
+diff --git a/configure b/configure
+index e94bcd08..c49a7aff 100755
+--- a/configure
++++ b/configure
+@@ -3573,6 +3573,7 @@ amrwb_mediacodec_decoder_deps="mediacodec"
+ amrwb_mediacodec_decoder_select="amr_parser"
+ av1_amf_encoder_deps="amf"
+ av1_amf_decoder_deps="amf"
++av1_bigocean_decoder_deps="pthreads"
+ av1_cuvid_decoder_deps="cuvid CUVIDAV1PICPARAMS"
+ av1_d3d12va_encoder_deps="d3d12va d3d12va_av1_headers"
+ av1_d3d12va_encoder_select="cbs_av1 d3d12va_encode"
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index 44baec7e..a865f6cd 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -276,6 +276,7 @@ OBJS-$(CONFIG_AURA_DECODER)            += cyuv.o
+ OBJS-$(CONFIG_AURA2_DECODER)           += aura.o
+ OBJS-$(CONFIG_AV1_DECODER)             += av1dec.o av1_parse.o
+ OBJS-$(CONFIG_AV1_CUVID_DECODER)       += cuviddec.o
++OBJS-$(CONFIG_AV1_BIGOCEAN_DECODER)    += bigocean_av1.o
+ OBJS-$(CONFIG_AV1_D3D12VA_ENCODER)     += d3d12va_encode_av1.o av1_levels.o
+ OBJS-$(CONFIG_AV1_MEDIACODEC_DECODER)  += mediacodecdec.o
+ OBJS-$(CONFIG_AV1_MEDIACODEC_ENCODER)  += mediacodecenc.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index ae0f0c6b..e81618a5 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -867,6 +867,7 @@ extern const FFCodec ff_libaom_av1_decoder;
+ /* hwaccel hooks only, so prefer external decoders */
+ extern const FFCodec ff_av1_decoder;
+ extern const FFCodec ff_av1_cuvid_decoder;
++extern const FFCodec ff_av1_bigocean_decoder;
+ extern const FFCodec ff_av1_d3d12va_encoder;
+ extern const FFCodec ff_av1_mediacodec_decoder;
+ extern const FFCodec ff_av1_mediacodec_encoder;
+diff --git a/libavcodec/bigocean_av1.c b/libavcodec/bigocean_av1.c
+new file mode 100644
+index 00000000..72f84273
+--- /dev/null
++++ b/libavcodec/bigocean_av1.c
+@@ -0,0 +1,1433 @@
++/*
++ * Décodeur AV1 matériel BigOcean (Google Tensor G1 / gs101, Pixel 6) par le
++ * démon p6-av1d de Pixel Server (paquet pixel-server-bigocean-gs101).
++ *
++ * Le bloc BigOcean n'a pas d'interface V4L2 : le calcul des registres est
++ * fait par une bibliothèque fermée (bionic) que seul un processus Android
++ * peut charger. Le démon, dans un chroot bionic, la pilote et rend les
++ * images dans des dma-buf (NV12 ou P010) passés par SCM_RIGHTS sur un
++ * socket Unix SOCK_SEQPACKET (protocole ci-dessous, copie de
++ * src/p6av1d.h du paquet). Les images sortent sans copie : le dma-buf est
++ * projeté ici, signalé par AV_FRAME_DATA_PIXELSERVER_DMABUF (scale_g2d le
++ * donne au G2D tel quel), et rendu au démon à la libération de l'image.
++ *
++ * Plusieurs paquets en vol (protocole 2) : pendant que le bloc décode un
++ * paquet, le suivant est déjà écrit dans un autre tampon d'entrée (caches
++ * nettoyés ici), et les images rendues sont préparées pour le processeur
++ * ici aussi : le démon ne fait plus que décoder.
++ *
++ * Repli : si le démon est absent, refuse la session (occupé, version) ou
++ * disparaît en cours de route, le décodage continue avec libdav1d dans ce
++ * même décodeur. En cours de route, les paquets depuis la dernière image
++ * clé sont gardés (64 Mio au plus) et rejoués : les images déjà sorties
++ * sont écartées, la suite sort sans trou. Les images de libdav1d sont
++ * converties en NV12/P010 (même format que celles du bloc).
++ *
++ * Retour : sous libdav1d, à chaque image clé (2 s au moins entre deux
++ * essais), une nouvelle session est demandée au démon ; s'il répond,
++ * libdav1d est vidé (ses images sortent toutes), puis l'image clé et la
++ * suite repartent par le bloc. Une image clé AV1 affichée remet à zéro
++ * toutes les références : rien de ce qui précède ne manque au bloc (l'entête
++ * de séquence est repris de l'extradata si le paquet ne le porte pas).
++ *
++ * Métadonnées HDR10 : les OBU de métadonnées du flux (HDR CLL, HDR MDCV)
++ * sont lues ici et jointes aux images (sauf si le conteneur les donne déjà).
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++#include <errno.h>
++#include <poll.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <sys/socket.h>
++#include <sys/time.h>
++#include <sys/un.h>
++#include <unistd.h>
++#include <linux/dma-buf.h>
++#ifndef SO_PEERCRED
++#include <asm/socket.h>             /* caché par glibc sans _GNU_SOURCE */
++#endif
++
++#include "libavutil/avassert.h"
++#include "libavutil/frame.h"
++#include "libavutil/imgutils.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/mastering_display_metadata.h"
++#include "libavutil/mem.h"
++#include "libavutil/opt.h"
++#include "libavutil/pixdesc.h"
++#include "libavutil/time.h"
++
++#include "avcodec.h"
++#include "codec_internal.h"
++#include "decode.h"
++
++/* ---- protocole (src/p6av1d.h de pixel-server-bigocean-gs101) ---- */
++#define P6AV1D_VERSION     2
++#define P6AV1D_ENTREES_MAX 8
++enum {
++    P6AV1D_OUVRIR = 0x50360001,
++    P6AV1D_OUVERT,
++    P6AV1D_PAQUET,
++    P6AV1D_IMAGE,
++    P6AV1D_FIN_PAQUET,
++    P6AV1D_RENDRE,
++    P6AV1D_ENTREE,
++    P6AV1D_TAMPON_ENTREE,
++};
++#define P6AV1D_FD          1u
++#define P6AV1D_CORROMPUE   2u
++
++struct p6av1d_ouvrir { uint32_t type, version, largeur, hauteur, ips, entrees; };
++struct p6av1d_ouvert { uint32_t type; int32_t statut; uint32_t entrees, version; };
++struct p6av1d_tampon_entree { uint32_t type, index, taille; int32_t statut; };
++struct p6av1d_paquet { uint32_t type, entree, taille, numero; int64_t pts, duree; };
++struct p6av1d_image {
++    uint32_t type, id, tampon, taille_tampon;
++    int64_t pts, duree;
++    uint32_t largeur, hauteur, bits, pas, decalage_uv, drapeaux, paquet, reserve;
++};
++struct p6av1d_fin_paquet { uint32_t type; int32_t statut; uint32_t images, numero; };
++struct p6av1d_rendre { uint32_t type, id; };
++struct p6av1d_entree { uint32_t type, index, taille, reserve; };
++
++#define MAX_TAMPONS 1024        /* numéros de tampon d'une session */
++#define MAX_FILE    16          /* images reçues, pas encore sorties */
++#define HIST_OCTETS (64 << 20)  /* paquets gardés pour le repli */
++#define HIST_PAQUETS 4096
++#define RETOUR_DELAI 2000000    /* µs entre deux essais de retour au bloc */
++#define RETOUR       1          /* repli_image : de retour au bloc, continuer */
++
++/* Projection d'un tampon d'image, dans un AVBufferRef : les images sorties
++ * en gardent une référence, et elle n'est démontée qu'à la dernière, même
++ * si le démon a remplacé le tampon de ce numéro entre-temps. */
++typedef struct BOTampon {
++    int fd;
++    uint8_t *base;
++    size_t taille;
++} BOTampon;
++
++/* SO_PEERCRED (struct ucred sans _GNU_SOURCE, que ffmpeg ne définit pas) */
++typedef struct BOCred {
++    int32_t pid;
++    uint32_t uid, gid;
++} BOCred;
++
++/* Connexion au démon, partagée (AVBufferRef) par le décodeur et les images
++ * en vol : le socket et les projections vivent jusqu'à la dernière. */
++typedef struct BOSession {
++    int s;
++    pthread_mutex_t verrou;     /* envois depuis les fils qui libèrent les images */
++    AVBufferRef *tampons[MAX_TAMPONS];  /* BOTampon */
++    atomic_int en_vol;
++} BOSession;
++
++typedef struct BOImage {
++    AVBufferRef *session;
++    AVBufferRef *tampon;        /* la projection de l'image */
++    uint32_t id;
++} BOImage;
++
++/* métadonnées HDR10 lues dans les OBU de métadonnées */
++typedef struct BOHdr {
++    int mdcv, cll;
++    uint16_t prim[3][2], blanc[2];
++    uint32_t lum_max, lum_min;
++    uint16_t max_cll, max_fall;
++} BOHdr;
++
++typedef struct BOEntree {
++    uint8_t *base;
++    size_t taille;
++    int fd;
++    int libre;
++} BOEntree;
++
++/* paquet envoyé au démon, pas encore terminé (FIN_PAQUET) */
++typedef struct BOVol {
++    uint32_t numero;
++    int entree;
++    AVPacket *props;
++    BOHdr hdr;
++} BOVol;
++
++/* image reçue, pas encore sortie */
++typedef struct BOFile {
++    struct p6av1d_image m;
++    AVPacket *props;
++    BOHdr hdr;
++} BOFile;
++
++/* paquet gardé pour le repli (rejoué dans libdav1d) */
++typedef struct BOHist {
++    AVPacket *pkt;
++    uint32_t numero;
++    int fini;                   /* FIN_PAQUET reçu */
++    int images;                 /* images reçues du démon pour ce paquet */
++} BOHist;
++
++typedef struct BOContext {
++    const AVClass *class;
++    char *socket;
++    int ips;
++    int nb_entrees;
++    int cpu;
++    int repli_autorise;
++    int repli_opt;              /* option bigocean_repli (repli_autorise : bascule encore permise) */
++    int retour_opt;
++
++    AVBufferRef *session_ref;
++    BOSession *session;
++    BOEntree entrees[P6AV1D_ENTREES_MAX];
++    int n_entrees;
++    BOVol vol[P6AV1D_ENTREES_MAX];
++    int vol_debut, n_vol;
++    BOFile file[MAX_FILE];
++    int file_debut, n_file;
++    uint32_t numero;
++    BOHdr hdr;
++    AVPacket *pkt;
++    int eof;
++
++    BOHist *hist;
++    int n_hist, cap_hist;
++    size_t octets_hist;
++    int hist_perdu;
++
++    /* repli libdav1d */
++    AVCodecContext *dav1d;
++    AVFrame *trame;
++    int repli;
++    int64_t a_jeter;
++    AVFrame *attente[32];       /* images de libdav1d sorties pendant le rejeu */
++    int n_attente;
++
++    /* retour au bloc */
++    int64_t t_essai;            /* dernier essai (av_gettime_relative) */
++    AVPacket *pkt_retour;       /* image clé gardée pendant la vidange de libdav1d */
++    int vidange;
++    int retours;
++    int64_t dav1d_debut;        /* images_dav1d au début du repli en cours */
++    int premier_paquet;         /* session neuve : entête de séquence à vérifier */
++
++    int64_t images, corrompues, images_dav1d;
++} BOContext;
++
++/* ------------------------------------------------------------- session */
++
++static void tampon_liberer(void *opaque, uint8_t *data)
++{
++    BOTampon *t = (BOTampon *)data;
++
++    if (t->base)
++        munmap(t->base, t->taille);
++    if (t->fd >= 0)
++        close(t->fd);
++    av_free(t);
++}
++
++static void session_liberer(void *opaque, uint8_t *data)
++{
++    BOSession *s = (BOSession *)data;
++
++    for (int i = 0; i < MAX_TAMPONS; i++)
++        av_buffer_unref(&s->tampons[i]);
++    if (s->s >= 0)
++        close(s->s);
++    pthread_mutex_destroy(&s->verrou);
++    av_free(s);
++}
++
++static int envoyer(BOSession *s, const void *m, size_t n)
++{
++    ssize_t r;
++
++    pthread_mutex_lock(&s->verrou);
++    r = s->s >= 0 ? send(s->s, m, n, MSG_NOSIGNAL) : -1;
++    pthread_mutex_unlock(&s->verrou);
++    return r == (ssize_t)n ? 0 : AVERROR(r < 0 && s->s >= 0 ? errno : EPIPE);
++}
++
++/* reçoit un message et l'éventuel descripteur joint ; attendre = 0 : rend
++ * AVERROR(EAGAIN) s'il n'y a rien */
++static int recevoir(BOSession *s, void *m, size_t n, int *fd, int attendre)
++{
++    char ctl[CMSG_SPACE(sizeof(int))];
++    struct iovec io = { m, n };
++    struct msghdr h = { .msg_iov = &io, .msg_iovlen = 1,
++                        .msg_control = ctl, .msg_controllen = sizeof(ctl) };
++    ssize_t r = recvmsg(s->s, &h, MSG_CMSG_CLOEXEC | (attendre ? 0 : MSG_DONTWAIT));
++
++    *fd = -1;
++    if (r < 0 && !attendre && (errno == EAGAIN || errno == EWOULDBLOCK))
++        return AVERROR(EAGAIN);
++    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
++        return AVERROR(ETIMEDOUT);          /* SO_RCVTIMEO : démon muet */
++    if (r <= 0)
++        return r ? AVERROR(errno) : AVERROR(EPIPE);
++    for (struct cmsghdr *c = CMSG_FIRSTHDR(&h); c; c = CMSG_NXTHDR(&h, c))
++        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS)
++            memcpy(fd, CMSG_DATA(c), sizeof(int));
++    return r;
++}
++
++static void synchro(int fd, uint64_t drapeaux)
++{
++    struct dma_buf_sync s = { .flags = drapeaux };
++
++    while (ioctl(fd, DMA_BUF_IOCTL_SYNC, &s) < 0 && (errno == EINTR || errno == EAGAIN))
++        ;
++}
++
++static void entree_fermer(BOEntree *e)
++{
++    if (e->base)
++        munmap(e->base, e->taille);
++    if (e->fd >= 0)
++        close(e->fd);
++    e->base = NULL;
++    e->fd = -1;
++    e->taille = 0;
++}
++
++/* TAMPON_ENTREE reçu : projette le tampon d'entrée */
++static int tampon_entree(AVCodecContext *avctx, const struct p6av1d_tampon_entree *t, int fd)
++{
++    BOContext *c = avctx->priv_data;
++    BOEntree *e;
++
++    if (t->index >= (unsigned)c->n_entrees || t->statut || fd < 0) {
++        if (fd >= 0)
++            close(fd);
++        av_log(avctx, AV_LOG_ERROR, "p6-av1d : tampon d'entrée %u refusé (%d)\n", t->index, t->statut);
++        return t->statut ? AVERROR(-t->statut) : AVERROR(EPROTO);
++    }
++    e = &c->entrees[t->index];
++    entree_fermer(e);
++    e->base = mmap(NULL, t->taille, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    if (e->base == MAP_FAILED) {
++        e->base = NULL;
++        close(fd);
++        return AVERROR(errno);
++    }
++    e->fd = fd;
++    e->taille = t->taille;
++    e->libre = 1;
++    return 0;
++}
++
++/* -------------------------------------------------- métadonnées HDR10 */
++
++static int leb128(const uint8_t **p, const uint8_t *fin, uint64_t *v)
++{
++    *v = 0;
++    for (int i = 0; i < 8; i++) {
++        if (*p >= fin)
++            return -1;
++        *v |= (uint64_t)(**p & 0x7f) << (7 * i);
++        if (!(*(*p)++ & 0x80))
++            return 0;
++    }
++    return -1;
++}
++
++/* OBU de métadonnées (type 5) d'une unité temporelle : HDR CLL (1), HDR MDCV (2) */
++static void lire_hdr(BOHdr *h, const uint8_t *p, int n)
++{
++    const uint8_t *fin = p + n;
++
++    while (p < fin) {
++        int type = (p[0] >> 3) & 15, ext = p[0] & 4, avec_taille = p[0] & 2;
++        uint64_t taille, mtype;
++        const uint8_t *q;
++
++        p += 1 + !!ext;
++        if (p > fin)
++            return;
++        if (!avec_taille)
++            taille = fin - p;
++        else if (leb128(&p, fin, &taille) < 0 || taille > (uint64_t)(fin - p))
++            return;
++        q = p;
++        p += taille;
++        if (type != 5 || leb128(&q, p, &mtype) < 0)
++            continue;
++        if (mtype == 1 && p - q >= 4) {
++            h->max_cll = AV_RB16(q);
++            h->max_fall = AV_RB16(q + 2);
++            h->cll = 1;
++        } else if (mtype == 2 && p - q >= 24) {
++            for (int i = 0; i < 3; i++) {
++                h->prim[i][0] = AV_RB16(q + 4 * i);
++                h->prim[i][1] = AV_RB16(q + 4 * i + 2);
++            }
++            h->blanc[0] = AV_RB16(q + 12);
++            h->blanc[1] = AV_RB16(q + 14);
++            h->lum_max = AV_RB32(q + 16);
++            h->lum_min = AV_RB32(q + 20);
++            h->mdcv = 1;
++        }
++    }
++}
++
++/* jointes à l'image, sauf si le conteneur les donne (ff_decode_*_new) */
++static int joindre_hdr(AVCodecContext *avctx, AVFrame *frame, const BOHdr *h)
++{
++    int ret;
++
++    if (h->mdcv) {
++        AVMasteringDisplayMetadata *m;
++        if ((ret = ff_decode_mastering_display_new(avctx, frame, &m)) < 0)
++            return ret;
++        if (m) {
++            for (int i = 0; i < 3; i++) {
++                m->display_primaries[i][0] = av_make_q(h->prim[i][0], 1 << 16);
++                m->display_primaries[i][1] = av_make_q(h->prim[i][1], 1 << 16);
++            }
++            m->white_point[0] = av_make_q(h->blanc[0], 1 << 16);
++            m->white_point[1] = av_make_q(h->blanc[1], 1 << 16);
++            m->max_luminance = av_make_q(h->lum_max, 1 << 8);
++            m->min_luminance = av_make_q(h->lum_min, 1 << 14);
++            m->has_primaries = m->has_luminance = 1;
++        }
++    }
++    if (h->cll) {
++        AVContentLightMetadata *l;
++        if ((ret = ff_decode_content_light_new(avctx, frame, &l)) < 0)
++            return ret;
++        if (l) {
++            l->MaxCLL = h->max_cll;
++            l->MaxFALL = h->max_fall;
++        }
++    }
++    return 0;
++}
++
++/* -------------------------------------------------- paquets gardés (repli) */
++
++static void hist_vider(BOContext *c)
++{
++    for (int i = 0; i < c->n_hist; i++)
++        av_packet_free(&c->hist[i].pkt);
++    c->n_hist = 0;
++    c->octets_hist = 0;
++}
++
++/* retire les paquets terminés qui précèdent la dernière image clé */
++static void hist_elaguer(BOContext *c)
++{
++    int cle = -1, k;
++
++    for (int i = c->n_hist - 1; i > 0; i--)
++        if (c->hist[i].pkt->flags & AV_PKT_FLAG_KEY) {
++            cle = i;
++            break;
++        }
++    if (cle <= 0)
++        return;
++    for (k = 0; k < cle && c->hist[k].fini; k++) {
++        c->octets_hist -= c->hist[k].pkt->size;
++        av_packet_free(&c->hist[k].pkt);
++    }
++    if (k) {
++        memmove(c->hist, c->hist + k, (c->n_hist - k) * sizeof(*c->hist));
++        c->n_hist -= k;
++    }
++}
++
++static int hist_ajouter(AVCodecContext *avctx, const AVPacket *pkt, uint32_t numero)
++{
++    BOContext *c = avctx->priv_data;
++    BOHist *h;
++
++    if (!c->repli_autorise)
++        return 0;
++    if (pkt->flags & AV_PKT_FLAG_KEY)
++        c->hist_perdu = 0;
++    if (c->hist_perdu)
++        return 0;
++    if (c->n_hist >= HIST_PAQUETS || c->octets_hist + pkt->size > HIST_OCTETS) {
++        /* GOP trop long : un repli éventuel attendra l'image clé suivante */
++        hist_vider(c);
++        c->hist_perdu = 1;
++        return 0;
++    }
++    if (c->n_hist == c->cap_hist) {
++        int cap = FFMAX(64, c->cap_hist * 2);
++        void *t = av_realloc_array(c->hist, cap, sizeof(*c->hist));
++        if (!t)
++            return AVERROR(ENOMEM);
++        c->hist = t;
++        c->cap_hist = cap;
++    }
++    h = &c->hist[c->n_hist];
++    h->pkt = av_packet_clone(pkt);
++    if (!h->pkt)
++        return AVERROR(ENOMEM);
++    h->numero = numero;
++    h->fini = h->images = 0;
++    c->n_hist++;
++    c->octets_hist += pkt->size;
++    return 0;
++}
++
++static BOHist *hist_chercher(BOContext *c, uint32_t numero)
++{
++    for (int i = c->n_hist - 1; i >= 0; i--)
++        if (c->hist[i].numero == numero)
++            return &c->hist[i];
++    return NULL;
++}
++
++/* -------------------------------------------------- repli libdav1d */
++
++static int envoyer_paquet(AVCodecContext *avctx, const AVPacket *pkt);
++static int ouvrir_session(AVCodecContext *avctx);
++
++static int repli_ouvrir(AVCodecContext *avctx)
++{
++    BOContext *c = avctx->priv_data;
++    const AVCodec *d = avcodec_find_decoder_by_name("libdav1d");
++    int ret;
++
++    if (!d) {
++        av_log(avctx, AV_LOG_ERROR, "BigOcean : pas de libdav1d pour le repli\n");
++        return AVERROR_DECODER_NOT_FOUND;
++    }
++    c->dav1d = avcodec_alloc_context3(d);
++    c->trame = av_frame_alloc();
++    if (!c->dav1d || !c->trame)
++        return AVERROR(ENOMEM);
++    c->dav1d->width = avctx->coded_width ? avctx->coded_width : avctx->width;
++    c->dav1d->height = avctx->coded_height ? avctx->coded_height : avctx->height;
++    c->dav1d->pkt_timebase = avctx->pkt_timebase;
++    c->dav1d->time_base = avctx->time_base;
++    c->dav1d->framerate = avctx->framerate;
++    c->dav1d->thread_count = avctx->thread_count;
++    c->dav1d->flags = avctx->flags;
++    c->dav1d->flags2 = avctx->flags2;
++    c->dav1d->err_recognition = avctx->err_recognition;
++    c->dav1d->color_primaries = avctx->color_primaries;
++    c->dav1d->color_trc = avctx->color_trc;
++    c->dav1d->colorspace = avctx->colorspace;
++    c->dav1d->color_range = avctx->color_range;
++    c->dav1d->chroma_sample_location = avctx->chroma_sample_location;
++    if (avctx->extradata_size > 0) {
++        c->dav1d->extradata = av_mallocz(avctx->extradata_size + AV_INPUT_BUFFER_PADDING_SIZE);
++        if (!c->dav1d->extradata)
++            return AVERROR(ENOMEM);
++        memcpy(c->dav1d->extradata, avctx->extradata, avctx->extradata_size);
++        c->dav1d->extradata_size = avctx->extradata_size;
++    }
++    for (int i = 0; i < avctx->nb_coded_side_data; i++) {
++        const AVPacketSideData *sd = &avctx->coded_side_data[i];
++        if (!av_packet_side_data_add(&c->dav1d->coded_side_data, &c->dav1d->nb_coded_side_data,
++                                     sd->type, av_memdup(sd->data, sd->size), sd->size, 0))
++            return AVERROR(ENOMEM);
++    }
++    if ((ret = avcodec_open2(c->dav1d, d, NULL)) < 0)
++        return ret;
++    c->repli = 1;
++    return 0;
++}
++
++/* Bascule en cours de route : le démon a disparu (ou ne répond plus). Les
++ * images déjà reçues restent valables (dma-buf projetés) et sortiront ; les
++ * paquets gardés sont rejoués dans libdav1d, dont les premières images
++ * (celles que le démon a déjà rendues) sont écartées. */
++static int basculer(AVCodecContext *avctx, int cause)
++{
++    BOContext *c = avctx->priv_data;
++    BOSession *s = c->session;
++    int ret;
++
++    if (!c->repli_autorise) {
++        av_log(avctx, AV_LOG_ERROR, "BigOcean : démon p6-av1d perdu (%s)\n", av_err2str(cause));
++        return cause;
++    }
++    av_log(avctx, AV_LOG_WARNING, "BigOcean : démon p6-av1d perdu (%s) après %"PRId64" images ; "
++           "suite par libdav1d%s (%d paquets rejoués)\n", av_err2str(cause), c->images,
++           c->hist_perdu ? " à partir de la prochaine image clé" : "", c->n_hist);
++    c->repli_autorise = 0;      /* pas d'autre bascule avant un retour au bloc */
++    c->t_essai = av_gettime_relative();
++    if (s && s->s >= 0) {
++        pthread_mutex_lock(&s->verrou);
++        shutdown(s->s, SHUT_RDWR);
++        pthread_mutex_unlock(&s->verrou);
++    }
++    for (int i = 0; i < c->n_entrees; i++)
++        entree_fermer(&c->entrees[i]);
++    for (int i = 0; i < c->n_vol; i++)
++        av_packet_free(&c->vol[(c->vol_debut + i) % P6AV1D_ENTREES_MAX].props);
++    c->n_vol = 0;
++    if ((ret = repli_ouvrir(avctx)) < 0)
++        return ret;
++    if (c->n_hist && !(c->hist[0].pkt->flags & AV_PKT_FLAG_KEY))
++        av_log(avctx, AV_LOG_WARNING, "BigOcean : rejeu sans image clé en tête\n");
++    /* une image par paquet terminé ou entamé par le démon : déjà sortie ou
++     * dans la file, à écarter de ce que libdav1d rendra */
++    c->a_jeter = 0;
++    for (int i = 0; i < c->n_hist; i++)
++        c->a_jeter += c->hist[i].images;
++    for (int i = 0; i < c->n_hist; i++) {
++        while ((ret = avcodec_send_packet(c->dav1d, c->hist[i].pkt)) == AVERROR(EAGAIN)) {
++            /* libdav1d plein : prendre une image (écartée, ou gardée pour la suite) */
++            if ((ret = avcodec_receive_frame(c->dav1d, c->trame)) < 0)
++                break;
++            if (c->a_jeter > 0) {
++                c->a_jeter--;
++                av_frame_unref(c->trame);
++            } else if (c->n_attente < FF_ARRAY_ELEMS(c->attente)) {
++                c->attente[c->n_attente++] = av_frame_clone(c->trame);
++                av_frame_unref(c->trame);
++            } else {
++                av_frame_unref(c->trame);
++                av_log(avctx, AV_LOG_ERROR, "BigOcean : rejeu, image perdue\n");
++            }
++        }
++        if (ret < 0 && ret != AVERROR(EAGAIN))
++            av_log(avctx, AV_LOG_WARNING, "BigOcean : rejeu, paquet refusé (%s)\n", av_err2str(ret));
++    }
++    hist_vider(c);
++    return 0;
++}
++
++/* image libdav1d (yuv420p, yuv420p10le) -> NV12 / P010 (format du bloc) */
++static int convertir(AVCodecContext *avctx, AVFrame *out, const AVFrame *in)
++{
++    enum AVPixelFormat fmt = in->format == AV_PIX_FMT_YUV420P ? AV_PIX_FMT_NV12 :
++                             in->format == AV_PIX_FMT_YUV420P10 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NONE;
++    int ret;
++
++    if (fmt == AV_PIX_FMT_NONE)
++        return av_frame_ref(out, in);           /* 4:4:4, 12 bits… : tel quel */
++    if (avctx->pix_fmt != fmt || avctx->width != in->width || avctx->height != in->height) {
++        avctx->pix_fmt = fmt;
++        if ((ret = ff_set_dimensions(avctx, in->width, in->height)) < 0)
++            return ret;
++    }
++    if ((ret = ff_get_buffer(avctx, out, 0)) < 0)
++        return ret;
++    /* ff_get_buffer a déjà joint les données annexes globales (conteneur) ;
++     * libdav1d aussi : n'en garder qu'un exemplaire (sinon EEXIST plus loin) */
++    av_frame_side_data_free(&out->side_data, &out->nb_side_data);
++    if ((ret = av_frame_copy_props(out, in)) < 0)
++        return ret;
++    if (fmt == AV_PIX_FMT_NV12) {
++        av_image_copy_plane(out->data[0], out->linesize[0], in->data[0], in->linesize[0],
++                            in->width, in->height);
++        for (int y = 0; y < (in->height + 1) / 2; y++) {
++            uint8_t *d = out->data[1] + (ptrdiff_t)y * out->linesize[1];
++            const uint8_t *u = in->data[1] + (ptrdiff_t)y * in->linesize[1];
++            const uint8_t *v = in->data[2] + (ptrdiff_t)y * in->linesize[2];
++            for (int x = 0; x < (in->width + 1) / 2; x++) {
++                d[2 * x] = u[x];
++                d[2 * x + 1] = v[x];
++            }
++        }
++    } else {
++        for (int y = 0; y < in->height; y++) {
++            uint16_t *d = (uint16_t *)(out->data[0] + (ptrdiff_t)y * out->linesize[0]);
++            const uint16_t *s = (const uint16_t *)(in->data[0] + (ptrdiff_t)y * in->linesize[0]);
++            for (int x = 0; x < in->width; x++)
++                d[x] = s[x] << 6;
++        }
++        for (int y = 0; y < (in->height + 1) / 2; y++) {
++            uint16_t *d = (uint16_t *)(out->data[1] + (ptrdiff_t)y * out->linesize[1]);
++            const uint16_t *u = (const uint16_t *)(in->data[1] + (ptrdiff_t)y * in->linesize[1]);
++            const uint16_t *v = (const uint16_t *)(in->data[2] + (ptrdiff_t)y * in->linesize[2]);
++            for (int x = 0; x < (in->width + 1) / 2; x++) {
++                d[2 * x] = u[x] << 6;
++                d[2 * x + 1] = v[x] << 6;
++            }
++        }
++    }
++    return 0;
++}
++
++/* type de chaque OBU : 1 = entête de séquence, 2 = délimiteur temporel ;
++ * rend le décalage après le délimiteur de tête (0 s'il n'y en a pas) */
++static int obu_seq(const uint8_t *p, int n, int *apres_td)
++{
++    const uint8_t *debut = p, *fin = p + n;
++    int premier = 1, seq = 0;
++
++    *apres_td = 0;
++    while (p < fin) {
++        int type = (p[0] >> 3) & 15, ext = p[0] & 4, avec_taille = p[0] & 2;
++        uint64_t taille;
++
++        p += 1 + !!ext;
++        if (p > fin)
++            break;
++        if (!avec_taille)
++            taille = fin - p;
++        else if (leb128(&p, fin, &taille) < 0 || taille > (uint64_t)(fin - p))
++            break;
++        p += taille;
++        if (type == 1)
++            seq = 1;
++        if (premier && type == 2)
++            *apres_td = p - debut;
++        premier = 0;
++    }
++    return seq;
++}
++
++static void session_fermer(BOContext *c)
++{
++    for (int i = 0; i < P6AV1D_ENTREES_MAX; i++) {
++        entree_fermer(&c->entrees[i]);
++        av_packet_free(&c->vol[i].props);
++    }
++    c->n_entrees = c->n_vol = c->vol_debut = 0;
++    av_buffer_unref(&c->session_ref);   /* les images en vol gardent la leur */
++    c->session = NULL;
++}
++
++/* entête de séquence de l'extradata (av1C : 4 octets puis configOBUs ;
++ * sinon OBU bruts), NULL s'il n'y en a pas */
++static const uint8_t *seq_extradata(AVCodecContext *avctx, int *n)
++{
++    const uint8_t *x = avctx->extradata;
++    int td;
++
++    *n = 0;
++    if (avctx->extradata_size > 4 && (x[0] & 0x80) && obu_seq(x + 4, avctx->extradata_size - 4, &td)) {
++        *n = avctx->extradata_size - 4;
++        return x + 4;
++    }
++    if (avctx->extradata_size > 0 && !(x[0] & 0x80) && obu_seq(x, avctx->extradata_size, &td)) {
++        *n = avctx->extradata_size;
++        return x;
++    }
++    return NULL;
++}
++
++/* Premier paquet d'une session sans entête de séquence (image clé au milieu
++ * d'un flux dont l'encodeur ne le répète pas) : celui de l'extradata est
++ * inséré (après le délimiteur temporel éventuel). Rend 1 si *out est fait. */
++static int prefixer_seq(AVCodecContext *avctx, const AVPacket *pkt, AVPacket *out)
++{
++    int apres_td, n_seq;
++    const uint8_t *seq;
++
++    if (obu_seq(pkt->data, pkt->size, &apres_td) || !(seq = seq_extradata(avctx, &n_seq)))
++        return 0;
++    if (av_new_packet(out, pkt->size + n_seq) < 0 || av_packet_copy_props(out, pkt) < 0) {
++        av_packet_unref(out);
++        return AVERROR(ENOMEM);
++    }
++    memcpy(out->data, pkt->data, apres_td);
++    memcpy(out->data + apres_td, seq, n_seq);
++    memcpy(out->data + apres_td + n_seq, pkt->data + apres_td, pkt->size - apres_td);
++    return 1;
++}
++
++/* Sous libdav1d, image clé : nouvelle session au démon ; si elle s'ouvre, le
++ * paquet est gardé et libdav1d vidé (repli_image enchaîne). Rend 1 si le
++ * retour est engagé. */
++static int tenter_retour(AVCodecContext *avctx, AVPacket *pkt)
++{
++    BOContext *c = avctx->priv_data;
++    int64_t t = av_gettime_relative();
++    int apres_td, n_seq, ret;
++
++    if (!c->retour_opt || !c->repli_opt || c->vidange || t - c->t_essai < RETOUR_DELAI)
++        return 0;
++    c->t_essai = t;
++    if (access(c->socket, W_OK) < 0)
++        return 0;
++    if (!obu_seq(pkt->data, pkt->size, &apres_td) && !seq_extradata(avctx, &n_seq)) {
++        av_log(avctx, AV_LOG_DEBUG, "BigOcean : image clé sans entête de séquence, retour remis\n");
++        return 0;
++    }
++    session_fermer(c);
++    if ((ret = ouvrir_session(avctx)) < 0) {
++        av_log(avctx, AV_LOG_VERBOSE, "BigOcean : toujours indisponible (%s)\n", av_err2str(ret));
++        session_fermer(c);
++        return 0;
++    }
++    if (!(c->pkt_retour = av_packet_alloc()) || av_packet_ref(c->pkt_retour, pkt) < 0) {
++        av_packet_free(&c->pkt_retour);
++        session_fermer(c);
++        return 0;
++    }
++    /* libdav1d rend tout ce qui précède l'image clé, puis se termine */
++    if (c->dav1d)
++        avcodec_send_packet(c->dav1d, NULL);
++    c->vidange = 1;
++    return 1;
++}
++
++/* libdav1d vidé : l'image clé gardée part au bloc, libdav1d est fermé */
++static int finir_retour(AVCodecContext *avctx)
++{
++    BOContext *c = avctx->priv_data;
++    int ret;
++
++    avcodec_free_context(&c->dav1d);
++    av_frame_free(&c->trame);
++    c->vidange = 0;
++    c->repli = 0;
++    c->a_jeter = 0;
++    c->repli_autorise = c->repli_opt;   /* une nouvelle bascule est permise */
++    hist_vider(c);
++    c->hist_perdu = 0;
++    c->retours++;
++    av_log(avctx, AV_LOG_INFO, "BigOcean : retour au bloc à l'image clé (pts %"PRId64") après "
++           "%"PRId64" images de libdav1d\n", c->pkt_retour->pts,
++           c->images_dav1d - c->dav1d_debut);
++    c->dav1d_debut = c->images_dav1d;
++    ret = envoyer_paquet(avctx, c->pkt_retour);
++    av_packet_free(&c->pkt_retour);
++    if (ret < 0 && (ret = basculer(avctx, ret)) < 0)
++        return ret;
++    return RETOUR;
++}
++
++static int repli_image(AVCodecContext *avctx, AVFrame *frame)
++{
++    BOContext *c = avctx->priv_data;
++    int ret;
++
++    for (;;) {
++        if (c->n_attente) {
++            AVFrame *f = c->attente[0];
++            memmove(c->attente, c->attente + 1, --c->n_attente * sizeof(*c->attente));
++            if (!f)
++                return AVERROR(ENOMEM);
++            ret = convertir(avctx, frame, f);
++            av_frame_free(&f);
++            if (ret >= 0)
++                c->images_dav1d++;
++            return ret;
++        }
++        ret = avcodec_receive_frame(c->dav1d, c->trame);
++        if (ret == 0) {
++            if (c->a_jeter > 0) {
++                c->a_jeter--;
++                av_frame_unref(c->trame);
++                continue;
++            }
++            ret = convertir(avctx, frame, c->trame);
++            av_frame_unref(c->trame);
++            if (ret >= 0)
++                c->images_dav1d++;
++            return ret;
++        }
++        if (c->vidange)         /* libdav1d vidé (EOF ; EAGAIN par prudence) */
++            return finir_retour(avctx);
++        if (ret != AVERROR(EAGAIN))
++            return ret;
++        ret = ff_decode_get_packet(avctx, c->pkt);
++        if (ret == AVERROR_EOF) {
++            ret = avcodec_send_packet(c->dav1d, NULL);
++            if (ret < 0 && ret != AVERROR_EOF)
++                return ret;
++            continue;
++        }
++        if (ret < 0)
++            return ret;
++        if ((c->pkt->flags & AV_PKT_FLAG_KEY) && tenter_retour(avctx, c->pkt)) {
++            av_packet_unref(c->pkt);
++            continue;
++        }
++        ret = avcodec_send_packet(c->dav1d, c->pkt);
++        av_packet_unref(c->pkt);
++        if (ret < 0 && ret != AVERROR(EAGAIN)) {
++            av_log(avctx, AV_LOG_WARNING, "libdav1d : %s\n", av_err2str(ret));
++            if (avctx->err_recognition & AV_EF_EXPLODE)
++                return ret;
++        }
++    }
++}
++
++/* -------------------------------------------------- ouverture */
++
++static int ouvrir_session(AVCodecContext *avctx)
++{
++    BOContext *c = avctx->priv_data;
++    struct sockaddr_un a = { .sun_family = AF_UNIX };
++    struct timeval tv = { .tv_sec = 15 };
++    struct p6av1d_ouvrir o = { P6AV1D_OUVRIR, P6AV1D_VERSION };
++    struct p6av1d_ouvert r;
++    BOSession *s;
++    int ret, fd;
++
++    s = av_mallocz(sizeof(*s));
++    if (!s)
++        return AVERROR(ENOMEM);
++    s->s = -1;
++    pthread_mutex_init(&s->verrou, NULL);
++    c->session_ref = av_buffer_create((uint8_t *)s, sizeof(*s), session_liberer, NULL, 0);
++    if (!c->session_ref) {
++        session_liberer(NULL, (uint8_t *)s);
++        return AVERROR(ENOMEM);
++    }
++    c->session = s;
++
++    s->s = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++    if (s->s < 0 || strlen(c->socket) >= sizeof(a.sun_path))
++        return AVERROR(EINVAL);
++    strcpy(a.sun_path, c->socket);
++    if (connect(s->s, (struct sockaddr *)&a, sizeof(a)) < 0)
++        return AVERROR(errno);
++    /* le démon tourne en root : un socket tenu par un autre compte (ni root,
++     * ni le nôtre) n'est pas lui */
++    {
++        BOCred cr;
++        socklen_t n = sizeof(cr);
++
++        if (getsockopt(s->s, SOL_SOCKET, SO_PEERCRED, &cr, &n) < 0)
++            return AVERROR(errno);
++        if (n != sizeof(cr))
++            return AVERROR(EPROTO);
++        if (cr.uid != 0 && cr.uid != geteuid()) {
++            av_log(avctx, AV_LOG_ERROR, "p6-av1d : socket tenu par le compte %u, refusé\n", cr.uid);
++            return AVERROR(EPERM);
++        }
++    }
++    setsockopt(s->s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
++
++    o.largeur = avctx->width;
++    o.hauteur = avctx->height;
++    o.ips = c->ips;
++    if (!o.ips && avctx->framerate.num > 0 && avctx->framerate.den > 0)
++        o.ips = av_clip((avctx->framerate.num + avctx->framerate.den / 2) / avctx->framerate.den, 1, 240);
++    o.entrees = c->nb_entrees;
++    if ((ret = envoyer(s, &o, sizeof(o))) < 0)
++        return ret;
++    ret = recevoir(s, &r, sizeof(r), &fd, 1);
++    if (fd >= 0)
++        close(fd);
++    if (ret < 0)
++        return ret;
++    if (ret != sizeof(r) || r.type != P6AV1D_OUVERT)
++        return AVERROR(EPROTO);
++    if (r.statut)
++        return AVERROR(-r.statut);
++    if (r.entrees < 1 || r.entrees > P6AV1D_ENTREES_MAX)
++        return AVERROR(EPROTO);
++    c->n_entrees = r.entrees;
++    c->premier_paquet = 1;
++    for (int i = 0; i < c->n_entrees; i++) {
++        struct p6av1d_tampon_entree t;
++        ret = recevoir(s, &t, sizeof(t), &fd, 1);
++        if (ret < 0)
++            return ret;
++        if (ret != sizeof(t) || t.type != P6AV1D_TAMPON_ENTREE) {
++            if (fd >= 0)
++                close(fd);
++            return AVERROR(EPROTO);
++        }
++        if ((ret = tampon_entree(avctx, &t, fd)) < 0)
++            return ret;
++    }
++    av_log(avctx, AV_LOG_VERBOSE, "BigOcean : session ouverte (%dx%d, %u i/s déclarées, "
++           "%d paquets en vol)\n", avctx->width, avctx->height, o.ips, c->n_entrees);
++    return 0;
++}
++
++static av_cold int bo_init(AVCodecContext *avctx)
++{
++    BOContext *c = avctx->priv_data;
++    int ret;
++
++    c->pkt = av_packet_alloc();
++    if (!c->pkt)
++        return AVERROR(ENOMEM);
++    c->repli_opt = c->repli_autorise;
++    c->t_essai = av_gettime_relative();
++    for (int i = 0; i < P6AV1D_ENTREES_MAX; i++)
++        c->entrees[i].fd = -1;
++    for (int i = 0; i < MAX_FILE; i++)
++        if (!(c->file[i].props = av_packet_alloc()))
++            return AVERROR(ENOMEM);
++
++    ret = ouvrir_session(avctx);
++    if (ret >= 0)
++        return 0;
++    av_log(avctx, c->repli_autorise ? AV_LOG_WARNING : AV_LOG_ERROR,
++           "BigOcean indisponible (p6-av1d, %s : %s)%s\n", c->socket, av_err2str(ret),
++           c->repli_autorise ? " : décodage par libdav1d" : "");
++    for (int i = 0; i < c->n_entrees; i++)
++        entree_fermer(&c->entrees[i]);
++    av_buffer_unref(&c->session_ref);
++    c->session = NULL;
++    if (!c->repli_autorise)
++        return ret;
++    c->repli_autorise = 0;
++    return repli_ouvrir(avctx);
++}
++
++/* -------------------------------------------------- décodage par le démon */
++
++static void image_liberee(void *opaque, uint8_t *data)
++{
++    BOImage *i = opaque;
++    BOSession *s = (BOSession *)i->session->data;
++    struct p6av1d_rendre r = { P6AV1D_RENDRE, i->id };
++
++    envoyer(s, &r, sizeof(r));
++    atomic_fetch_sub(&s->en_vol, 1);
++    av_buffer_unref(&i->tampon);
++    av_buffer_unref(&i->session);
++    av_free(i);
++}
++
++static void rendre(BOContext *c, uint32_t id)
++{
++    struct p6av1d_rendre r = { P6AV1D_RENDRE, id };
++    envoyer(c->session, &r, sizeof(r));
++}
++
++/* un message du démon : image (mise en file), fin de paquet, tampon d'entrée */
++static int traiter_message(AVCodecContext *avctx, int attendre)
++{
++    BOContext *c = avctx->priv_data;
++    BOSession *s = c->session;
++    union {
++        uint32_t type;
++        struct p6av1d_image i;
++        struct p6av1d_fin_paquet f;
++        struct p6av1d_tampon_entree t;
++    } m;
++    int fd, ret = recevoir(s, &m, sizeof(m), &fd, attendre);
++
++    if (ret < 0)
++        return ret;
++    if (m.type == P6AV1D_FIN_PAQUET && ret == sizeof(m.f)) {
++        BOVol *v = &c->vol[c->vol_debut];
++        BOHist *h;
++        if (!c->n_vol || v->numero != m.f.numero)
++            return AVERROR(EPROTO);
++        c->entrees[v->entree].libre = 1;
++        av_packet_free(&v->props);
++        c->vol_debut = (c->vol_debut + 1) % P6AV1D_ENTREES_MAX;
++        c->n_vol--;
++        if ((h = hist_chercher(c, m.f.numero))) {
++            h->fini = 1;
++            hist_elaguer(c);
++        }
++        if (m.f.statut) {
++            av_log(avctx, AV_LOG_WARNING, "BigOcean : paquet %u refusé ou erreur (%d)\n",
++                   m.f.numero, m.f.statut);
++            if (avctx->err_recognition & AV_EF_EXPLODE)
++                return AVERROR_INVALIDDATA;
++        }
++        return 0;
++    }
++    if (m.type == P6AV1D_TAMPON_ENTREE && ret == sizeof(m.t))
++        return tampon_entree(avctx, &m.t, fd);
++    if (m.type != P6AV1D_IMAGE || ret != sizeof(m.i) || m.i.tampon >= MAX_TAMPONS) {
++        if (fd >= 0)
++            close(fd);
++        return AVERROR(EPROTO);
++    }
++    if (m.i.drapeaux & P6AV1D_FD) {
++        /* nouvelle projection ; l'ancienne reste aux images qui la tiennent */
++        BOTampon *t;
++        av_buffer_unref(&s->tampons[m.i.tampon]);
++        if (!(t = av_mallocz(sizeof(*t)))) {
++            if (fd >= 0)
++                close(fd);
++            return AVERROR(ENOMEM);
++        }
++        t->fd = fd;
++        t->taille = m.i.taille_tampon;
++        t->base = mmap(NULL, t->taille, PROT_READ, MAP_SHARED, fd, 0);
++        if (t->base == MAP_FAILED) {
++            ret = AVERROR(errno);
++            t->base = NULL;
++            tampon_liberer(NULL, (uint8_t *)t);
++            return ret;
++        }
++        s->tampons[m.i.tampon] = av_buffer_create((uint8_t *)t, sizeof(*t), tampon_liberer, NULL, 0);
++        if (!s->tampons[m.i.tampon]) {
++            tampon_liberer(NULL, (uint8_t *)t);
++            return AVERROR(ENOMEM);
++        }
++    } else if (fd >= 0) {
++        close(fd);
++    }
++    if (!s->tampons[m.i.tampon] || c->n_file >= MAX_FILE) {
++        rendre(c, m.i.id);
++        av_log(avctx, AV_LOG_ERROR, "BigOcean : image %u ignorée\n", m.i.id);
++        return 0;
++    }
++    {
++        BOFile *f = &c->file[(c->file_debut + c->n_file) % MAX_FILE];
++        BOHist *h = hist_chercher(c, m.i.paquet);
++        f->m = m.i;
++        av_packet_unref(f->props);
++        f->hdr = c->hdr;
++        for (int i = 0; i < c->n_vol; i++) {
++            const BOVol *v = &c->vol[(c->vol_debut + i) % P6AV1D_ENTREES_MAX];
++            if (v->numero == m.i.paquet) {
++                av_packet_copy_props(f->props, v->props);
++                f->hdr = v->hdr;
++                break;
++            }
++        }
++        if (h)
++            h->images++;
++        c->n_file++;
++    }
++    return 0;
++}
++
++/* agrandit le tampon d'entrée i (libre) : réponse attendue, les autres
++ * messages en route sont traités au passage */
++static int agrandir(AVCodecContext *avctx, int i, size_t taille)
++{
++    BOContext *c = avctx->priv_data;
++    struct p6av1d_entree e = { P6AV1D_ENTREE, i, taille };
++    int ret;
++
++    entree_fermer(&c->entrees[i]);
++    c->entrees[i].libre = 0;
++    if ((ret = envoyer(c->session, &e, sizeof(e))) < 0)
++        return ret;
++    while (!c->entrees[i].base)
++        if ((ret = traiter_message(avctx, 1)) < 0)
++            return ret;
++    return 0;
++}
++
++/* écrit le paquet dans un tampon d'entrée libre et l'envoie, sans attendre */
++static int envoyer_paquet_brut(AVCodecContext *avctx, const AVPacket *pkt)
++{
++    BOContext *c = avctx->priv_data;
++    struct p6av1d_paquet p = { P6AV1D_PAQUET, 0, pkt->size, c->numero++,
++                               pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts, pkt->duration };
++    BOEntree *e = NULL;
++    BOVol *v;
++    int i, ret;
++
++    for (i = 0; i < c->n_entrees; i++)
++        if (c->entrees[i].libre) {
++            e = &c->entrees[i];
++            break;
++        }
++    av_assert0(e && c->n_vol < c->n_entrees);
++    /* le paquet et sa marge de zéros : demandés au démon, puis vérifiés dans
++     * ce qu'il a donné (le tampon est projeté à la taille qu'il annonce) */
++    if ((size_t)pkt->size + AV_INPUT_BUFFER_PADDING_SIZE > e->taille &&
++        (ret = agrandir(avctx, i, (size_t)pkt->size + AV_INPUT_BUFFER_PADDING_SIZE)) < 0)
++        return ret;
++    if ((size_t)pkt->size + AV_INPUT_BUFFER_PADDING_SIZE > e->taille)
++        return AVERROR(EINVAL);
++    synchro(e->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
++    memcpy(e->base, pkt->data, pkt->size);
++    memset(e->base + pkt->size, 0, AV_INPUT_BUFFER_PADDING_SIZE); /* lecture anticipée du bloc */
++    synchro(e->fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
++    lire_hdr(&c->hdr, pkt->data, pkt->size);
++    if ((ret = hist_ajouter(avctx, pkt, p.numero)) < 0)
++        return ret;
++    p.entree = i;
++    v = &c->vol[(c->vol_debut + c->n_vol) % P6AV1D_ENTREES_MAX];
++    v->numero = p.numero;
++    v->entree = i;
++    v->hdr = c->hdr;
++    v->props = av_packet_alloc();
++    if (!v->props)
++        return AVERROR(ENOMEM);
++    av_packet_copy_props(v->props, pkt);
++    e->libre = 0;
++    c->n_vol++;
++    return envoyer(c->session, &p, sizeof(p));
++}
++
++static int envoyer_paquet(AVCodecContext *avctx, const AVPacket *pkt)
++{
++    BOContext *c = avctx->priv_data;
++    AVPacket *tmp;
++    int ret;
++
++    if (!c->premier_paquet)
++        return envoyer_paquet_brut(avctx, pkt);
++    c->premier_paquet = 0;
++    if (!(tmp = av_packet_alloc()))
++        return AVERROR(ENOMEM);
++    ret = prefixer_seq(avctx, pkt, tmp);
++    if (ret > 0)
++        av_log(avctx, AV_LOG_VERBOSE, "BigOcean : entête de séquence de l'extradata inséré\n");
++    if (ret >= 0)
++        ret = envoyer_paquet_brut(avctx, ret ? tmp : pkt);
++    av_packet_free(&tmp);
++    return ret;
++}
++
++static int sortir_image(AVCodecContext *avctx, AVFrame *frame)
++{
++    BOContext *c = avctx->priv_data;
++    BOSession *s = c->session;
++    BOFile *f = &c->file[c->file_debut];
++    const struct p6av1d_image *m = &f->m;
++    AVBufferRef *ref = s->tampons[m->tampon];
++    const BOTampon *t = ref ? (const BOTampon *)ref->data : NULL;
++    enum AVPixelFormat fmt = m->bits > 8 ? AV_PIX_FMT_P010 : AV_PIX_FMT_NV12;
++    /* octets d'une ligne de chaque plan (chroma : largeur arrondie au pair) */
++    const uint64_t ligne = (uint64_t)((m->largeur + 1) & ~1u) * (m->bits > 8 ? 2 : 1);
++    BOImage *i;
++    AVFrameSideData *sd;
++    int ret;
++
++    c->file_debut = (c->file_debut + 1) % MAX_FILE;
++    c->n_file--;
++    /* géométrie venue du démon : les deux plans dans la projection, sans
++     * chevauchement, au pas d'une ligne au moins */
++    if (!t || !m->largeur || !m->hauteur ||
++        av_image_check_size(m->largeur, m->hauteur, 0, avctx) < 0 ||
++        m->pas < ligne || m->pas > INT_MAX ||
++        (uint64_t)m->decalage_uv + (uint64_t)m->pas * ((m->hauteur + 1) / 2) > t->taille ||
++        (uint64_t)m->pas * m->hauteur > m->decalage_uv) {
++        rendre(c, m->id);
++        return AVERROR(EPROTO);
++    }
++    i = av_mallocz(sizeof(*i));
++    if (!i)
++        return AVERROR(ENOMEM);
++    i->id = m->id;
++    i->session = av_buffer_ref(c->session_ref);
++    i->tampon = av_buffer_ref(ref);
++    if (i->session && i->tampon)
++        frame->buf[0] = av_buffer_create(t->base, t->taille, image_liberee, i,
++                                         AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[0]) {
++        av_buffer_unref(&i->tampon);
++        av_buffer_unref(&i->session);
++        av_free(i);
++        rendre(c, m->id);
++        return AVERROR(ENOMEM);
++    }
++    atomic_fetch_add(&s->en_vol, 1);
++    /* lecture au processeur possible : invalider les caches (le bloc a écrit
++     * l'image) ; le G2D n'en a pas besoin (bigocean_cpu=0) */
++    if (c->cpu)
++        synchro(t->fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
++
++    if (avctx->pix_fmt != fmt || avctx->width != m->largeur || avctx->height != m->hauteur) {
++        av_log(avctx, AV_LOG_VERBOSE, "BigOcean : %ux%u %s\n", m->largeur, m->hauteur,
++               av_get_pix_fmt_name(fmt));
++        avctx->pix_fmt = fmt;
++        if ((ret = ff_set_dimensions(avctx, m->largeur, m->hauteur)) < 0)
++            return ret;
++    }
++    frame->format = fmt;
++    frame->width = m->largeur;
++    frame->height = m->hauteur;
++    frame->data[0] = t->base;
++    frame->data[1] = t->base + m->decalage_uv;
++    frame->linesize[0] = frame->linesize[1] = m->pas;
++
++    if ((ret = ff_decode_frame_props(avctx, frame)) < 0 ||
++        (ret = ff_decode_frame_props_from_pkt(avctx, frame, f->props)) < 0 ||
++        (ret = joindre_hdr(avctx, frame, &f->hdr)) < 0)
++        return ret;
++    frame->pts = m->pts;
++    frame->duration = m->duree;
++    frame->pkt_dts = AV_NOPTS_VALUE;
++    if (m->drapeaux & P6AV1D_CORROMPUE) {
++        frame->flags |= AV_FRAME_FLAG_CORRUPT;
++        c->corrompues++;
++    }
++    sd = av_frame_new_side_data(frame, AV_FRAME_DATA_PIXELSERVER_DMABUF, sizeof(AVPixelServerDmabuf));
++    if (sd) {
++        AVPixelServerDmabuf *d = (AVPixelServerDmabuf *)sd->data;
++        d->fd = t->fd;
++        d->size = t->taille;
++        d->base = t->base;
++    }
++    c->images++;
++    return 0;
++}
++
++static int bo_receive_frame(AVCodecContext *avctx, AVFrame *frame)
++{
++    BOContext *c = avctx->priv_data;
++    int ret;
++
++    for (;;) {
++        if (c->n_file)
++            return sortir_image(avctx, frame);
++        if (c->repli) {
++            if ((ret = repli_image(avctx, frame)) != RETOUR)
++                return ret;
++            continue;
++        }
++        /* alimenter : un paquet de plus en vol tant qu'il y a un tampon libre */
++        if (!c->eof && c->n_vol < c->n_entrees) {
++            ret = ff_decode_get_packet(avctx, c->pkt);
++            if (ret == 0) {
++                if (c->pkt->size)
++                    ret = envoyer_paquet(avctx, c->pkt);
++                av_packet_unref(c->pkt);
++                if (ret < 0 && (ret = basculer(avctx, ret)) < 0)
++                    return ret;
++                continue;
++            }
++            if (ret == AVERROR_EOF) {
++                c->eof = 1;
++            } else if (ret != AVERROR(EAGAIN)) {
++                return ret;
++            } else {
++                /* rien à envoyer : prendre ce qui est déjà arrivé, sinon
++                 * redemander un paquet tant que la file n'est pas pleine */
++                while (!c->n_file && c->n_vol &&
++                       (ret = traiter_message(avctx, 0)) >= 0)
++                    ;
++                if (ret < 0 && ret != AVERROR(EAGAIN) && (ret = basculer(avctx, ret)) < 0)
++                    return ret;
++                if (c->n_file || c->repli)
++                    continue;
++                if (c->n_vol < c->n_entrees)
++                    return AVERROR(EAGAIN);
++            }
++        }
++        if (!c->n_vol)
++            return c->eof ? AVERROR_EOF : AVERROR(EAGAIN);
++        /* file d'envoi pleine ou fin du flux : attendre le démon */
++        if ((ret = traiter_message(avctx, 1)) < 0 && (ret = basculer(avctx, ret)) < 0)
++            return ret;
++    }
++}
++
++static void bo_flush(AVCodecContext *avctx)
++{
++    BOContext *c = avctx->priv_data;
++
++    if (c->session && !c->repli && !c->vidange) {
++        /* paquets en vol : attendre leur fin (images rendues aussitôt) */
++        while (c->n_vol) {
++            if (traiter_message(avctx, 1) < 0) {
++                basculer(avctx, AVERROR(EPIPE));
++                break;
++            }
++            while (c->n_file) {
++                rendre(c, c->file[c->file_debut].m.id);
++                c->file_debut = (c->file_debut + 1) % MAX_FILE;
++                c->n_file--;
++            }
++        }
++    }
++    /* images reçues mais pas sorties : rendues au démon */
++    while (c->n_file) {
++        if (c->session)
++            rendre(c, c->file[c->file_debut].m.id);
++        c->file_debut = (c->file_debut + 1) % MAX_FILE;
++        c->n_file--;
++    }
++    c->file_debut = 0;
++    hist_vider(c);
++    c->hist_perdu = 0;
++    c->a_jeter = 0;
++    while (c->n_attente)
++        av_frame_free(&c->attente[--c->n_attente]);
++    c->eof = 0;
++    if (c->vidange) {
++        /* retour engagé : abandonné (la session neuve n'a rien reçu) */
++        av_packet_free(&c->pkt_retour);
++        c->vidange = 0;
++        session_fermer(c);
++    }
++    if (c->dav1d)
++        avcodec_flush_buffers(c->dav1d);
++}
++
++static av_cold int bo_close(AVCodecContext *avctx)
++{
++    BOContext *c = avctx->priv_data;
++
++    if (c->session && !c->repli) {
++        /* sans attendre les paquets en vol : la fermeture du socket suffit */
++        while (c->n_file) {
++            rendre(c, c->file[c->file_debut].m.id);
++            c->file_debut = (c->file_debut + 1) % MAX_FILE;
++            c->n_file--;
++        }
++    }
++    if (c->images || c->images_dav1d)
++        av_log(avctx, AV_LOG_VERBOSE, "BigOcean : %"PRId64" images du bloc (%"PRId64" signalées "
++               "abîmées), %"PRId64" de libdav1d, %d retour(s) au bloc, %d encore en vol\n",
++               c->images, c->corrompues, c->images_dav1d, c->retours,
++               c->session ? atomic_load(&c->session->en_vol) : 0);
++    for (int i = 0; i < P6AV1D_ENTREES_MAX; i++) {
++        entree_fermer(&c->entrees[i]);
++        av_packet_free(&c->vol[i].props);
++    }
++    for (int i = 0; i < MAX_FILE; i++)
++        av_packet_free(&c->file[i].props);
++    hist_vider(c);
++    av_freep(&c->hist);
++    while (c->n_attente)
++        av_frame_free(&c->attente[--c->n_attente]);
++    av_packet_free(&c->pkt);
++    av_packet_free(&c->pkt_retour);
++    avcodec_free_context(&c->dav1d);
++    av_frame_free(&c->trame);
++    av_buffer_unref(&c->session_ref);    /* le socket se ferme avec la dernière image */
++    c->session = NULL;
++    return 0;
++}
++
++#define OFFSET(x) offsetof(BOContext, x)
++#define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
++static const AVOption options[] = {
++    { "bigocean_socket", "socket du démon p6-av1d", OFFSET(socket), AV_OPT_TYPE_STRING,
++      { .str = "/run/pixel-server/bigocean/p6-av1d.sock" }, 0, 0, VD },
++    { "bigocean_ips", "images/s déclarées au pilote (fréquence du bloc ; 0 = celles du flux)",
++      OFFSET(ips), AV_OPT_TYPE_INT, { .i64 = 0 }, 0, 240, VD },
++    { "bigocean_vol", "paquets en vol (tampons d'entrée)", OFFSET(nb_entrees), AV_OPT_TYPE_INT,
++      { .i64 = 3 }, 1, P6AV1D_ENTREES_MAX, VD },
++    { "bigocean_cpu", "préparer les images pour le processeur (0 : G2D seulement)", OFFSET(cpu),
++      AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "bigocean_repli", "continuer avec libdav1d si le démon est absent ou disparaît",
++      OFFSET(repli_autorise), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { "bigocean_retour", "après un repli, revenir au bloc à une image clé quand le démon répond",
++      OFFSET(retour_opt), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, VD },
++    { NULL }
++};
++
++static const AVClass bo_class = {
++    .class_name = "av1_bigocean",
++    .item_name  = av_default_item_name,
++    .option     = options,
++    .version    = LIBAVUTIL_VERSION_INT,
++};
++
++const FFCodec ff_av1_bigocean_decoder = {
++    .p.name         = "av1_bigocean",
++    CODEC_LONG_NAME("AV1 BigOcean (Google Tensor G1) par p6-av1d"),
++    .p.type         = AVMEDIA_TYPE_VIDEO,
++    .p.id           = AV_CODEC_ID_AV1,
++    .priv_data_size = sizeof(BOContext),
++    .p.priv_class   = &bo_class,
++    .init           = bo_init,
++    FF_CODEC_RECEIVE_FRAME_CB(bo_receive_frame),
++    .flush          = bo_flush,
++    .close          = bo_close,
++    .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING,
++    .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | FF_CODEC_CAP_INIT_CLEANUP |
++                      FF_CODEC_CAP_SETS_FRAME_PROPS,
++    .p.wrapper_name = "bigocean",
++};

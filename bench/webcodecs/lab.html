@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<title>ProtoFlix — labo WebCodecs</title>
+<style>
+  body { font: 14px system-ui, sans-serif; background: #111; color: #ddd; margin: 16px }
+  button, select { font: inherit; margin: 0 6px 6px 0 }
+  pre { background: #000; padding: 8px; white-space: pre-wrap; max-height: 40vh; overflow: auto }
+  canvas { max-width: 100%; background: #000; display: block; margin-top: 8px }
+</style>
+<h1>Labo WebCodecs + WebGPU</h1>
+<select id="file">
+  <option>forrest-hdr10.mp4</option>
+  <option>inter-hdr10.mp4</option>
+  <option>heart-sdr.mp4</option>
+  <option>mystery-dv5.mp4</option>
+</select>
+<button id="bench">Décodage seul</button>
+<button id="play">Lecture WebGPU</button>
+<select id="mode">
+  <option value="0">Image de Chrome (sans nos tons)</option>
+  <option value="1" selected>Nos tons</option>
+</select>
+<pre id="out"></pre>
+<canvas id="cv" width="1920" height="1080"></canvas>
+<script type="module" src="lab.js"></script>

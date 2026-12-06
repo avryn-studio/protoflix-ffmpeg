@@ -1,0 +1,344 @@
+--- a/libavfilter/vf_scale_cuda.c
++++ b/libavfilter/vf_scale_cuda.c
+@@ -125,6 +125,7 @@
+     int filter_size;
+     int dst_size;
+     int span_x;         ///< ProtoFlix (0095): texels a block of BLOCKX outputs reads; 0: no tiles
++    int span_y;         ///< ProtoFlix (0097): rows a block of BLOCKY outputs reads; 0: none
+ } CUDAScaleFilter;
+ 
+ typedef struct CUDATex {
+@@ -173,6 +174,7 @@
+     int in_as_integer;          ///< integer texture reads of the input
+     int in_width, in_height;
+     int normalize_crop;
++    int fused;                  ///< ProtoFlix (0097): the two generic passes in one kernel
+ } CUDAScaleFilterSet;
+ 
+ typedef struct CUDAScaleContext {
+@@ -214,6 +216,9 @@
+     CUfunction  cu_func_tmp_uv;
+     /* ProtoFlix (0095): the same pass in tiles, where the module has it */
+     CUfunction  cu_func_tiled_tmp, cu_func_tiled_tmp_uv;
++    /* ProtoFlix (0097): both generic passes in one kernel */
++    CUfunction  cu_func_fused, cu_func_fused_uv;
++    int         fused;
+     int         tiled;
+     CUfunction  cu_func_tmp_v;      ///< vertical float pass before RGB->YUV
+     CUfunction  cu_func_conv;       ///< conversion with a float RGB side
+@@ -917,6 +922,15 @@
+ 
+         /* ProtoFlix (0095): only where both planes have their tiled kernel. */
+         s->cu_func_tiled_tmp = s->cu_func_tiled_tmp_uv = NULL;
++        s->cu_func_fused = s->cu_func_fused_uv = NULL;
++        if (s->fused && s->interp_algo == INTERP_ALGO_LANCZOS && s->in_planes == 2 && s->out_planes == 2) {
++            snprintf(buf, sizeof(buf), "Subsample_Fused_%s_%s", in_fmt_name, out_fmt_name);
++            if (cu->cuModuleGetFunction(&s->cu_func_fused, s->cu_module, buf) != CUDA_SUCCESS)
++                s->cu_func_fused = NULL;
++            snprintf(buf, sizeof(buf), "Subsample_Fused_%s_%s_uv", in_fmt_name, out_fmt_name);
++            if (cu->cuModuleGetFunction(&s->cu_func_fused_uv, s->cu_module, buf) != CUDA_SUCCESS)
++                s->cu_func_fused = s->cu_func_fused_uv = NULL;
++        }
+         if (s->tiled && s->interp_algo == INTERP_ALGO_LANCZOS && s->in_planes == 2) {
+             snprintf(buf, sizeof(buf), "Subsample_Tiled_float_h_%s", in_fmt_name);
+             if (cu->cuModuleGetFunction(&s->cu_func_tiled_tmp, s->cu_module, buf) != CUDA_SUCCESS)
+@@ -1059,7 +1073,7 @@
+ 
+     /* ProtoFlix (0095): the texels a block of outputs shares, if the
+      * offsets never decrease (a tile starts at its first output's). */
+-    f->span_x = 0;
++    f->span_x = f->span_y = 0;
+     {
+         int ok = 1;
+         for (int i = 1; i < dst_size; i++)
+@@ -1067,6 +1081,9 @@
+         for (int b = 0; ok && b < dst_size; b += BLOCKX)
+             f->span_x = FFMAX(f->span_x, weights->offsets[FFMIN(b + BLOCKX, dst_size) - 1] -
+                                          weights->offsets[b] + f->filter_size);
++        for (int b = 0; ok && b < dst_size; b += BLOCKY)
++            f->span_y = FFMAX(f->span_y, weights->offsets[FFMIN(b + BLOCKY, dst_size) - 1] -
++                                         weights->offsets[b] + f->filter_size);
+     }
+ 
+     const size_t weights_size = weights->num_weights * sizeof(*tmp);
+@@ -1193,6 +1210,16 @@
+     return 0;
+ }
+ 
++/* ProtoFlix (0097): the fused kernel's shared memory: the horizontal sums
++ * of span_y rows of BLOCKX outputs, the texels they read, the block's
++ * horizontal weights; ch floats a sample. */
++static size_t pf_fused_bytes(int ch, const CUDAScaleFilter *fx, const CUDAScaleFilter *fy)
++{
++    return ((size_t)ch * fy->span_y * BLOCKX +
++            (size_t)ch * fy->span_y * fx->span_x +
++            (size_t)BLOCKX * (fx->filter_size | 1)) * sizeof(float);
++}
++
+ static int cudascale_filter_set_init(AVFilterContext *ctx,
+                                      CUDAScaleFilterSet *set,
+                                      int in_width, int in_height,
+@@ -1328,7 +1355,19 @@
+         }
+     }
+ 
+-    if (pass_x && pass_x->dst == CUDA_SCALE_BUF_TMP) {
++    /* ProtoFlix (0097): one kernel for both passes, without the
++     * intermediate, where its kernels exist and their tiles fit. */
++    set->fused = 0;
++    if (s->cu_func_fused && pass_x && pass_y && pass_x->dst == CUDA_SCALE_BUF_TMP &&
++        pass_y->src == CUDA_SCALE_BUF_TMP && all_planes == (CUDA_SCALE_PLANE_PRIMARY | CUDA_SCALE_PLANE_CHROMA) &&
++        pass_x->planes == all_planes && pass_y->planes == all_planes &&
++        pass_x->filter.span_x && pass_x->filter_uv.span_x &&
++        pass_y->filter.span_y && pass_y->filter_uv.span_y &&
++        pf_fused_bytes(1, &pass_x->filter, &pass_y->filter) <= 48 * 1024 &&
++        pf_fused_bytes(2, &pass_x->filter_uv, &pass_y->filter_uv) <= 48 * 1024)
++        set->fused = 1;
++
++    if (pass_x && pass_x->dst == CUDA_SCALE_BUF_TMP && !set->fused) {
+         ret = inter_buf_init(ctx, &set->tmp[0],
+                              outlink->w, in_height,
+                              out_sub_x, in_sub_y, s->in_planes,
+@@ -1751,6 +1790,56 @@
+                                        BLOCKX, BLOCKY, 1, shared, s->cu_stream, args, NULL));
+ }
+ 
++/* ProtoFlix (0097): one plane of both generic passes, from the input. The
++ * vertical pass's parameters, its source the input's crop as the
++ * horizontal pass read it. */
++static int pf_call_fused(AVFilterContext *ctx, const CUDAScalePass *pass_x,
++                         const CUDAScalePass *pass_y, int uv,
++                         const CUDATex *out, const CUDATex *in, int mpeg_range)
++{
++    CUDAScaleContext *s = ctx->priv;
++    CudaFunctions *cu = s->hwctx->internal->cuda_dl;
++    const CUDAScaleFilter *fx = uv ? &pass_x->filter_uv : &pass_x->filter;
++    const CUDAScaleFilter *fy = uv ? &pass_y->filter_uv : &pass_y->filter;
++    const int sx = uv ? in->log2_chroma_w : 0, sy = uv ? in->log2_chroma_h : 0;
++    const int dst_width  = uv ? AV_CEIL_RSHIFT(out->width,  out->log2_chroma_w) : out->width;
++    const int dst_height = uv ? AV_CEIL_RSHIFT(out->height, out->log2_chroma_h) : out->height;
++    CUfunction func = uv ? s->cu_func_fused_uv : s->cu_func_fused;
++
++    CUDAScaleKernelParams params = {
++        .src_tex = {in->tex[0], in->tex[1], in->tex[2], in->tex[3]},
++        .dst = { out->data[0], out->data[1], out->data[2], out->data[3] },
++        .dst_width = dst_width,
++        .dst_height = dst_height,
++        .dst_pitch = out->linesize[uv],
++        .src_left = in->crop_left >> sx,
++        .src_top = in->crop_top >> sy,
++        .src_width = AV_CEIL_RSHIFT(in->crop_width, sx),
++        .src_height = AV_CEIL_RSHIFT(in->crop_height, sy),
++        .param = s->param,
++        .mpeg_range = mpeg_range,
++        .weights = fy->weights,
++        .offsets = fy->offsets,
++        .filter_size = fy->filter_size,
++        .src_depth = pass_y->src_desc->comp[0].depth,
++        .src_storage_max = ((1U << pass_y->src_desc->comp[0].depth) - 1) <<
++                           pass_y->src_desc->comp[0].shift,
++        .color_matrix = s->color_matrix,
++        .dst_depth = pass_y->dst_desc->comp[0].depth,
++        .dst_shift = pass_y->dst_desc->comp[0].shift,
++        .h_weights = fx->weights,
++        .h_offsets = fx->offsets,
++        .h_filter_size = fx->filter_size,
++        .tmp_height = AV_CEIL_RSHIFT(s->filter_set.in_height, sy),
++    };
++    void *args[] = { &params };
++
++    return CHECK_CU(cu->cuLaunchKernel(func,
++                                       DIV_UP(dst_width, BLOCKX), DIV_UP(dst_height, BLOCKY), 1,
++                                       BLOCKX, BLOCKY, 1, pf_fused_bytes(uv ? 2 : 1, fx, fy),
++                                       s->cu_stream, args, NULL));
++}
++
+ static int cudascale_run_pass(AVFilterContext *ctx, const CUDAScalePass *pass,
+                               const CUDATex *out, const CUDATex *in)
+ {
+@@ -1866,6 +1955,21 @@
+         const CUDATex *src = &bufs[pass->src];
+         CUDATex *dst = &bufs[pass->dst];
+ 
++        /* ProtoFlix (0097): the horizontal pass is done within the
++         * vertical one, from the input. */
++        if (s->filter_set.fused && pass->dst == CUDA_SCALE_BUF_TMP)
++            continue;
++        if (s->filter_set.fused && pass->src == CUDA_SCALE_BUF_TMP) {
++            const CUDAScalePass *pass_x = &s->filter_set.passes[0];
++            const int mpeg_range = bufs[CUDA_SCALE_BUF_IN].color_range != AVCOL_RANGE_JPEG;
++            ret = pf_call_fused(ctx, pass_x, pass, 0, dst, &bufs[CUDA_SCALE_BUF_IN], mpeg_range);
++            if (ret >= 0)
++                ret = pf_call_fused(ctx, pass_x, pass, 1, dst, &bufs[CUDA_SCALE_BUF_IN], mpeg_range);
++            if (ret < 0)
++                goto fail;
++            continue;
++        }
++
+         ret = cudascale_run_pass(ctx, pass, dst, src);
+         if (ret < 0)
+             goto fail;
+@@ -1990,6 +2094,7 @@
+         { "bilinear", "bilinear", 0, AV_OPT_TYPE_CONST, { .i64 = INTERP_ALGO_BILINEAR }, 0, 0, FLAGS, .unit = "interp_algo" },
+         { "bicubic",  "bicubic",  0, AV_OPT_TYPE_CONST, { .i64 = INTERP_ALGO_BICUBIC  }, 0, 0, FLAGS, .unit = "interp_algo" },
+         { "lanczos",  "lanczos",  0, AV_OPT_TYPE_CONST, { .i64 = INTERP_ALGO_LANCZOS  }, 0, 0, FLAGS, .unit = "interp_algo" },
++    { "fused", "both generic passes in one kernel where they fit (0: as FFmpeg, for comparisons)", OFFSET(fused), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+     { "tiled", "horizontal generic pass in tiles where they fit (0: as FFmpeg, for comparisons)", OFFSET(tiled), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+     { "format", "Output video pixel format", OFFSET(format), AV_OPT_TYPE_PIXEL_FMT, { .i64 = AV_PIX_FMT_NONE }, INT_MIN, INT_MAX, .flags=FLAGS },
+     { "passthrough", "Do not process frames at all if parameters match", OFFSET(passthrough), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+--- a/libavfilter/vf_scale_cuda.cu
++++ b/libavfilter/vf_scale_cuda.cu
+@@ -1805,6 +1805,111 @@
+     }
+ }
+ 
++
++/*
++ * ProtoFlix (0097): the two generic passes in one kernel, without the float
++ * intermediate between them (25 MB at 4K to 1080p: 1920 x 2160 floats of
++ * luma, 960 x 1080 pairs of chroma). A block first computes, in shared
++ * memory, the horizontal sums of every row of the intermediate its outputs
++ * read, as the horizontal pass would have written them: the texels by the
++ * same tex2D at the same coordinates, the same weights in the same order.
++ * The row is clamped to the intermediate, as its texture read would have
++ * been. Then each output sums those rows as the vertical pass would have,
++ * from shared memory (pf_tile_v): the same floats, the same picture.
++ */
++__attribute__((shared)) int pf_org;
++
++template<int CH>
++__device__ static inline void pf_fused_fill(const CUDAScaleKernelParams &params, int plane)
++{
++    const int *ox = (const int *)params.h_offsets;
++    const float *wx = (const float *)params.h_weights;
++    const int *oy = (const int *)params.offsets;
++    const int fsx = params.h_filter_size, wp = fsx | 1;
++    const int x0 = blockIdx.x * blockDim.x, y0 = blockIdx.y * blockDim.y;
++    const int nx = min(x0 + (int)blockDim.x, params.dst_width) - x0;
++    const int yl = min(y0 + (int)blockDim.y, params.dst_height) - 1;
++    const int orgx = ox[x0], spanx = ox[x0 + nx - 1] - orgx + fsx;
++    const int orgy = oy[y0], spany = oy[yl] - orgy + params.filter_size;
++    const int bx = blockDim.x, tid = threadIdx.y * bx + threadIdx.x, nt = bx * blockDim.y;
++    float *hs   = (float *)pf_smem;           /* spany x bx, CH floats each */
++    float *tile = hs + CH * spany * bx;       /* CH planes of spany x spanx */
++    float *wsh  = tile + CH * spany * spanx;  /* bx x wp */
++
++    for (int k = tid; k < nx * fsx; k += nt) {
++        const int o = k / fsx;
++        wsh[o * wp + (k - o * fsx)] = wx[x0 * fsx + k];
++    }
++    for (int r = threadIdx.y; r < spany; r += blockDim.y) {
++        const int row = min(max(orgy + r, 0), params.tmp_height - 1);
++        const float cy = 0.5f + params.src_top + row;
++        for (int i = threadIdx.x; i < spanx; i += bx) {
++            const float cx = 0.5f + params.src_left + (orgx + i);
++            if (CH == 1) {
++                tile[r * spanx + i] = tex2D<float>(params.src_tex[plane], cx, cy);
++            } else {
++                float2 v = tex2D<float2>(params.src_tex[plane], cx, cy);
++                tile[r * spanx + i]           = v.x;
++                tile[(spany + r) * spanx + i] = v.y;
++            }
++        }
++    }
++    if (tid == 0)
++        pf_org = orgy;
++    pf_syncthreads();
++
++    if ((int)threadIdx.x < nx) {
++        const float *w = wsh + threadIdx.x * wp;
++        const int off = ox[x0 + threadIdx.x] - orgx;
++        for (int r = threadIdx.y; r < spany; r += blockDim.y) {
++            const float *t = tile + r * spanx + off;
++            if (CH == 1) {
++                float sum = 0.0f;
++                for (int i = 0; i < fsx; i++)
++                    sum += t[i] * w[i];
++                hs[r * bx + threadIdx.x] = sum;
++            } else {
++                const float *tv = t + spany * spanx;
++                float2 sum = make_float2(0.0f, 0.0f);
++                for (int i = 0; i < fsx; i++) {
++                    sum.x += t[i]  * w[i];
++                    sum.y += tv[i] * w[i];
++                }
++                ((float2 *)hs)[r * bx + threadIdx.x] = sum;
++            }
++        }
++    }
++    pf_syncthreads();
++}
++
++/* As Subsample_Generic (SCALE_DIR_Y), its rows from shared memory. */
++template<typename T, int dir>
++__device__ static inline T pf_tile_v(cudaTextureObject_t tex,
++                                     int xo, int yo,
++                                     int dst_width, int dst_height,
++                                     int src_left, int src_top,
++                                     int src_width, int src_height,
++                                     int bit_depth, int src_depth, int storage_max,
++                                     float param,
++                                     const float *weights, const int *offsets,
++                                     int filter_size)
++{
++    const float factor = bit_depth > 8 ? 0xFFFF : 0xFF;
++    const float code_max = (1U << src_depth) - 1;
++    const float sample_step = storage_max / code_max;
++    const floatT *t = (const floatT *)pf_smem + (offsets[yo] - pf_org) * blockDim.x + threadIdx.x;
++    const float *col = &weights[yo * filter_size];
++
++    floatT sum;
++    vec_set_scalar(sum, 0.0f);
++    for (int i = 0; i < filter_size; i++)
++        sum += t[i * blockDim.x] * col[i];
++
++    return from_floatN<T, floatT>(
++        saturate_rintf(sum * (factor / storage_max), code_max) * sample_step
++    );
++}
++
+ extern "C" {
+ 
+ #define NEAREST_KERNEL(C, S) \
+@@ -2299,4 +2404,24 @@
+ 
+ PF_TILED_FLOAT_H(semiplanar8)
+ PF_TILED_FLOAT_H(semiplanar10)
++
++/* ProtoFlix (0097): both generic passes in one kernel, NV12 and P010. */
++#define PF_FUSED(C, S, P, CH)                                                 \
++    __global__ void Subsample_Fused_##C##S(CUDAScaleKernelParams params)     \
++    {                                                                         \
++        pf_fused_fill<CH>(params, P);                                         \
++        SUBSAMPLE((Convert_##C::Convert##S<                                   \
++                       pf_tile_v<Convert_##C::in_T, SCALE_DIR_Y>,             \
++                       pf_tile_v<Convert_##C::in_T_uv, SCALE_DIR_Y> >),       \
++                  Convert_##C::out_T##S)                                      \
++    }
++
++#define PF_FUSEDS(C)        \
++    PF_FUSED(C,, 0, 1)      \
++    PF_FUSED(C, _uv, 1, 2)
++
++PF_FUSEDS(semiplanar8_semiplanar8)
++PF_FUSEDS(semiplanar10_semiplanar10)
++PF_FUSEDS(semiplanar10_semiplanar8)
++PF_FUSEDS(semiplanar8_semiplanar10)
+ }
+--- a/libavfilter/vf_scale_cuda.h
++++ b/libavfilter/vf_scale_cuda.h
+@@ -61,6 +61,14 @@
+     CUDAScaleColorMatrix color_matrix;
+     int dst_depth;
+     int dst_shift;
++
++    /* ProtoFlix (0097): both generic passes in one kernel. The horizontal
++     * filter, the vertical one being weights, offsets and filter_size; the
++     * height of the intermediate the two passes would have shared. */
++    CUdeviceptr h_weights;
++    CUdeviceptr h_offsets;
++    int h_filter_size;
++    int tmp_height;
+ } CUDAScaleKernelParams;
+ 
+ #endif

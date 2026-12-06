@@ -1,0 +1,46 @@
+From c4b98b14f9a7692fdeec187c2b91ae62b19c4914 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Wed, 7 Oct 2026 13:24:51 +0000
+Subject: [PATCH 1/6] =?UTF-8?q?avcodec/v4l2m2m:=20P010=20(10=20bits)=20en?=
+ =?UTF-8?q?=20sortie=20des=20d=C3=A9codeurs?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Le pilote MFC du Pixel 6 (gs101) rend le HEVC Main10 en V4L2_PIX_FMT_P010
+à un plan : luminance puis chrominance à bytesperline × hauteur (hauteur
+alignée rendue par G_FMT), même disposition que NV12 avec 16 bits par
+échantillon (10 bits de poids fort). Sans entrée dans la table, ffmpeg
+s'arrête sur « Internal bug, should not have happened » ; sans le cas
+dans v4l2_buffer_buf_to_swframe(), l'image n'aurait pas de chrominance.
+---
+ libavcodec/v4l2_buffers.c | 1 +
+ libavcodec/v4l2_fmt.c     | 3 +++
+ 2 files changed, 4 insertions(+)
+
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index 077c1ee9..8f3d3ebb 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -337,6 +337,7 @@ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
+     switch (avbuf->context->av_pix_fmt) {
+     case AV_PIX_FMT_NV12:
+     case AV_PIX_FMT_NV21:
++    case AV_PIX_FMT_P010:
+         if (avbuf->num_planes > 1)
+             break;
+         frame->linesize[1] = avbuf->plane_info[0].bytesperline;
+diff --git a/libavcodec/v4l2_fmt.c b/libavcodec/v4l2_fmt.c
+index 6df47e3f..2c792d89 100644
+--- a/libavcodec/v4l2_fmt.c
++++ b/libavcodec/v4l2_fmt.c
+@@ -51,6 +51,9 @@ static const struct fmt_conversion {
+     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YUV410) },
+     { AV_FMT(YUV410P),     AV_CODEC(RAWVIDEO),    V4L2_FMT(YVU410) },
+     { AV_FMT(NV12),        AV_CODEC(RAWVIDEO),    V4L2_FMT(NV12) },
++#ifdef V4L2_PIX_FMT_P010
++    { AV_FMT(P010),        AV_CODEC(RAWVIDEO),    V4L2_FMT(P010) },
++#endif
+     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(MJPEG) },
+     { AV_FMT(NONE),        AV_CODEC(MJPEG),       V4L2_FMT(JPEG) },
+ #ifdef V4L2_PIX_FMT_SRGGB8

@@ -1,0 +1,15 @@
+--- a/libavcodec/jpeg2000dec.c
++++ b/libavcodec/jpeg2000dec.c
+@@ -1887,7 +1887,11 @@
+         );
+     }
+     /* EOC marker reached */
+-    bytestream2_skip(&s->g, 2);
++    /* ProtoFlix: a tile part without data leaves s->g empty, with a NULL
++     * buffer: skipping in it is NULL + 0, undefined behaviour (found by
++     * tools/target_dec_fuzzer.c under UBSan). */
++    if (s->g.buffer)
++        bytestream2_skip(&s->g, 2);
+ 
+     return ret;
+ }

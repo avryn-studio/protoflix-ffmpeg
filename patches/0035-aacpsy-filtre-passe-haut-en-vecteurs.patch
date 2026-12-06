@@ -1,0 +1,49 @@
+--- a/libavcodec/aacpsy.c
++++ b/libavcodec/aacpsy.c
+@@ -713,9 +713,46 @@
+     }
+ }
+ 
++/* ProtoFlix (0035): the filter four outputs at a time (SSE2, NEON), each
++ * lane the C's operations on the C's operands in the C's order (sum2 starts
++ * at 0, and 0 + x is x; no contraction: the build has none), so the same
++ * samples to the bit. */
++#include "config.h"
++#if ARCH_X86 && HAVE_INTRINSICS_SSE2
++#include <emmintrin.h>
++#define HP_VF __m128
++#define HP_LD(p) _mm_loadu_ps(p)
++#define HP_ST(p, v) _mm_storeu_ps(p, v)
++#define HP_SET(x) _mm_set1_ps(x)
++#define HP_ADD _mm_add_ps
++#define HP_MUL _mm_mul_ps
++#elif ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++#include <arm_neon.h>
++#define HP_VF float32x4_t
++#define HP_LD(p) vld1q_f32(p)
++#define HP_ST(p, v) vst1q_f32(p, v)
++#define HP_SET(x) vdupq_n_f32(x)
++#define HP_ADD vaddq_f32
++#define HP_MUL vmulq_f32
++#endif
++
+ static void psy_hp_filter(const float *firbuf, float *hpfsmpl, const float *psy_fir_coeffs)
+ {
+     int i, j;
++#ifdef HP_VF
++    for (i = 0; i < AAC_BLOCK_SIZE_LONG; i += 4) {
++        HP_VF sum1 = HP_LD(firbuf + i + (PSY_LAME_FIR_LEN - 1) / 2);
++        HP_VF sum2 = HP_SET(0.0f);
++        for (j = 0; j < ((PSY_LAME_FIR_LEN - 1) / 2) - 1; j += 2) {
++            sum1 = HP_ADD(sum1, HP_MUL(HP_SET(psy_fir_coeffs[j]),
++                                       HP_ADD(HP_LD(firbuf + i + j), HP_LD(firbuf + i + PSY_LAME_FIR_LEN - j))));
++            sum2 = HP_ADD(sum2, HP_MUL(HP_SET(psy_fir_coeffs[j + 1]),
++                                       HP_ADD(HP_LD(firbuf + i + j + 1), HP_LD(firbuf + i + PSY_LAME_FIR_LEN - j - 1))));
++        }
++        HP_ST(hpfsmpl + i, HP_MUL(HP_ADD(sum1, sum2), HP_SET(32768.0f)));
++    }
++    return;
++#endif
+     for (i = 0; i < AAC_BLOCK_SIZE_LONG; i++) {
+         float sum1, sum2;
+         sum1 = firbuf[i + (PSY_LAME_FIR_LEN - 1) / 2];

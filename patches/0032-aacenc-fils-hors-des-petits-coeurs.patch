@@ -1,0 +1,87 @@
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -28,6 +28,17 @@
+  *              TODOs:
+  * add sane pulse detection
+  ***********************************/
++#include "config.h"
++#if HAVE_THREADS && HAVE_PTHREAD_SETAFFINITY_NP && HAVE_SCHED_GETAFFINITY
++/* ProtoFlix (0032): cpu_set_t and pthread_setaffinity_np, for the helpers */
++#ifndef _GNU_SOURCE
++#define _GNU_SOURCE
++#endif
++#include <pthread.h>
++#include <sched.h>
++#include <stdio.h>
++#define AAC_POOL_AFFINITY 1
++#endif
+ #include "libavutil/cpu.h"
+ #include <float.h>
+ #include <stdatomic.h>
+@@ -673,6 +684,56 @@
+     av_freep(pp);
+ }
+ 
++#ifdef AAC_POOL_AFFINITY
++/* ProtoFlix (0032): keep the helpers off the slowest cores when they are at
++ * most half as fast as the fastest (Linux's cpu_capacity; the Pixel 6 has
++ * four A55 at 160, two A76 at 498, two X1 at 1024). A run of jobs ends with
++ * its last job, and the scheduler put the helpers, idle between runs, on the
++ * little cores: the encoder thread waited for them at every run. Without the
++ * slowest, 30 s of 5.1 at 640 kb/s take 1.2 s instead of 5 (1.7 s on one
++ * thread). Where the capacities are equal or unknown, nothing changes, and
++ * which thread computes a job changes nothing in the result. */
++static av_cold void aac_pool_avoid_slow_cores(AACPool *p)
++{
++    cpu_set_t all, fast;
++    int lo = INT_MAX, hi = 0, n = 0;
++
++    if (sched_getaffinity(0, sizeof(all), &all))
++        return;
++    CPU_ZERO(&fast);
++    for (int pass = 0; pass < 2; pass++) {
++        for (int c = 0; c < CPU_SETSIZE; c++) {
++            char path[64];
++            FILE *f;
++            int cap = 0;
++            if (!CPU_ISSET(c, &all))
++                continue;
++            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpu_capacity", c);
++            if (!(f = fopen(path, "r")))
++                return;
++            if (fscanf(f, "%d", &cap) != 1)
++                cap = 0;
++            fclose(f);
++            if (cap <= 0)
++                return;
++            if (!pass) {
++                lo = FFMIN(lo, cap);
++                hi = FFMAX(hi, cap);
++            } else if (cap > lo) {
++                CPU_SET(c, &fast);
++                n++;
++            }
++        }
++        if (!pass && (!hi || 2 * lo > hi))
++            return;
++    }
++    if (!n)
++        return;
++    for (int i = 0; i < p->nb_workers; i++)
++        pthread_setaffinity_np(p->thread[i], sizeof(fast), &fast);
++}
++#endif
++
+ /* nb_threads counts the calling thread, which takes jobs too. */
+ static av_cold int aac_pool_init(AACPool **pp, int nb_threads)
+ {
+@@ -707,6 +768,9 @@
+         }
+         p->nb_workers++;
+     }
++#ifdef AAC_POOL_AFFINITY
++    aac_pool_avoid_slow_cores(p);
++#endif
+     return 0;
+ }
+ 

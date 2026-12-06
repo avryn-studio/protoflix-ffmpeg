@@ -1,0 +1,79 @@
+From a3dcdbac07513a71a7bcf88d4ad13ff68f5c1447 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Wed, 7 Oct 2026 13:39:31 +0000
+Subject: [PATCH 5/6] =?UTF-8?q?avcodec/v4l2m2m:=20horodatages=20n=C3=A9gat?=
+ =?UTF-8?q?ifs=20et=20absents?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Le cœur V4L2 du noyau range l'horodatage d'un tampon en u64 nanosecondes
+(v4l2_timeval_to_ns) : un timeval négatif ne revient pas intact. Un saut
+« -ss » placé avant « -i » (méthode de Jellyfin) donne des pts négatifs
+aux paquets qui précèdent le point de saut : ffmpeg récupérait des pts
+absurdes et jetait des images (44 au lieu de 105 pour -ss 1.5 avec
+hevc_v4l2m2m sur le MFC du Pixel 6).
+
+Tous les horodatages sont désormais décalés de 10^6 s à l'aller et
+rétablis au retour. La valeur 0, qu'aucun pts décalé n'atteint, code
+AV_NOPTS_VALUE : un flux brut (.h264, .hevc) sans pts ne reçoit plus 0
+pour chaque image (ffmpeg n'en gardait que deux sans -fps_mode
+passthrough) ; ffmpeg reconstitue les pts absents comme pour un décodeur
+logiciel.
+---
+ libavcodec/v4l2_buffers.c | 30 ++++++++++++++++++++++++------
+ 1 file changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index fb43226f..1aad0952 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -62,15 +62,31 @@ static inline AVRational v4l2_get_timebase(V4L2Buffer *avbuf)
+     return s->avctx->time_base;
+ }
+ 
++/*
++ * Horodatages transmis au pilote (struct timeval, en µs).
++ *
++ * Le cœur V4L2 du noyau convertit le timeval en u64 nanosecondes
++ * (v4l2_timeval_to_ns) : une valeur négative ne revient pas intacte. Or un
++ * saut avec « -ss » avant « -i » (ce que fait Jellyfin) donne des pts
++ * négatifs aux paquets qui précèdent le point de saut ; ffmpeg recevait
++ * alors des pts absurdes et jetait des images (44 au lieu de 105 pour
++ * -ss 1.5). On décale donc tous les horodatages de V4L2_PTS_BIAS (10^6 s)
++ * à l'aller et au retour. La valeur 0, inaccessible à un pts décalé,
++ * représente AV_NOPTS_VALUE (flux bruts .h264/.hevc sans horodatage) : le
++ * pts absent revient absent au lieu de valoir 0 pour toutes les images.
++ */
++#define V4L2_PTS_BIAS (INT64_C(1000000) * USEC_PER_SEC)
++
+ static inline void v4l2_set_pts(V4L2Buffer *out, int64_t pts)
+ {
+-    int64_t v4l2_pts;
+-
+-    if (pts == AV_NOPTS_VALUE)
+-        pts = 0;
++    int64_t v4l2_pts = 0;
+ 
+     /* convert pts to v4l2 timebase */
+-    v4l2_pts = av_rescale_q(pts, v4l2_get_timebase(out), v4l2_timebase);
++    if (pts != AV_NOPTS_VALUE) {
++        v4l2_pts = av_rescale_q(pts, v4l2_get_timebase(out), v4l2_timebase) + V4L2_PTS_BIAS;
++        if (v4l2_pts <= 0)
++            v4l2_pts = 1;
++    }
+     out->buf.timestamp.tv_usec = v4l2_pts % USEC_PER_SEC;
+     out->buf.timestamp.tv_sec = v4l2_pts / USEC_PER_SEC;
+ }
+@@ -82,8 +98,10 @@ static inline int64_t v4l2_get_pts(V4L2Buffer *avbuf)
+     /* convert pts back to encoder timebase */
+     v4l2_pts = (int64_t)avbuf->buf.timestamp.tv_sec * USEC_PER_SEC +
+                         avbuf->buf.timestamp.tv_usec;
++    if (!v4l2_pts)
++        return AV_NOPTS_VALUE;
+ 
+-    return av_rescale_q(v4l2_pts, v4l2_timebase, v4l2_get_timebase(avbuf));
++    return av_rescale_q(v4l2_pts - V4L2_PTS_BIAS, v4l2_timebase, v4l2_get_timebase(avbuf));
+ }
+ 
+ static enum AVColorPrimaries v4l2_get_color_primaries(V4L2Buffer *buf)

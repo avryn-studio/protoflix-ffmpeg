@@ -1,0 +1,83 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Mon, 12 Oct 2026 20:00:00 +0200
+Subject: [PATCH] =?UTF-8?q?avfilter/vf=5Fscale=5Fg2d:=20caches=20inval?=
+ =?UTF-8?q?id=C3=A9s=20avant=20une=20lecture=20processeur?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Une image en dma-buf (AV_FRAME_DATA_PIXELSERVER_DMABUF) peut venir d'un
+décodeur qui ne la prépare pas pour le processeur : av1_bigocean avec
+bigocean_cpu=0 (le G2D lit la mémoire, il n'en a pas besoin). Si
+scale_g2d doit quand même la lire au processeur (copie dans un dma-buf
+après un refus du G2D, ou swscale), il invalide d'abord les caches
+(DMA_BUF_IOCTL_SYNC START|READ), et ferme la lecture ensuite
+(END|READ), comme l'API des dma-buf le demande. Sans effet pour les
+images du MFC.
+---
+ libavfilter/vf_scale_g2d.c | 29 ++++++++++++++++++++++++++++-
+ 1 file changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/libavfilter/vf_scale_g2d.c b/libavfilter/vf_scale_g2d.c
+index bebb4acd..01b4bcef 100755
+--- a/libavfilter/vf_scale_g2d.c
++++ b/libavfilter/vf_scale_g2d.c
+@@ -999,6 +999,27 @@ static AVBufferRef *tampon_pool(ScaleG2DContext *s, AVBufferPool **pool, size_t
+     return av_buffer_pool_get(*pool);
+ }
+ 
++/*
++ * Image en dma-buf d'un décodeur qui ne la prépare pas pour le processeur
++ * (av1_bigocean avec bigocean_cpu=0 : caches laissés tels quels, le G2D
++ * n'en a pas besoin) : avant toute lecture au processeur (copie, swscale),
++ * invalider les caches (debut = DMA_BUF_SYNC_START), et la fermer ensuite
++ * (DMA_BUF_SYNC_END), comme l'API des dma-buf le demande. Sans conséquence
++ * pour les images du MFC.
++ */
++static void lecture_processeur(const AVFrame *in, uint64_t debut_fin)
++{
++    const AVFrameSideData *sd = av_frame_get_side_data(in, AV_FRAME_DATA_PIXELSERVER_DMABUF);
++    const AVPixelServerDmabuf *d;
++    struct dma_buf_sync sy = { .flags = debut_fin | DMA_BUF_SYNC_READ };
++
++    if (!sd || sd->size < sizeof(*d))
++        return;
++    d = (const AVPixelServerDmabuf *)sd->data;
++    if (d->fd >= 0 && in->data[0] >= d->base && in->data[0] < d->base + d->size)
++        ioctl(d->fd, DMA_BUF_IOCTL_SYNC, &sy);
++}
++
+ /* --- images d'un décodeur V4L2 --- */
+ 
+ /*
+@@ -1301,7 +1322,9 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+         dst[1] = copie->data + (size_t)s->pas_entree * in->height;
+         pas_dst[0] = pas_dst[1] = s->pas_entree;
+         synchro(copie, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
++        lecture_processeur(in, DMA_BUF_SYNC_START);
+         av_image_copy(dst, pas_dst, src, pas_src, in->format, in->width, in->height);
++        lecture_processeur(in, DMA_BUF_SYNC_END);
+         synchro(copie, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+         plans_in[0] = dst[0];
+         plans_in[1] = dst[1];
+@@ -1431,6 +1454,7 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+ static int traiter_logiciel(AVFilterContext *ctx, const AVFrame *in, AVFrame *out)
+ {
+     ScaleG2DContext *s = ctx->priv;
++    int ret;
+ 
+     if (!s->sws) {
+         s->sws = sws_alloc_context();
+@@ -1439,7 +1463,10 @@ static int traiter_logiciel(AVFilterContext *ctx, const AVFrame *in, AVFrame *ou
+         s->sws->flags = SWS_BICUBIC;
+     }
+     s->nb_images[MODE_LOGICIEL]++;
+-    return sws_scale_frame(s->sws, out, in);
++    lecture_processeur(in, DMA_BUF_SYNC_START);
++    ret = sws_scale_frame(s->sws, out, in);
++    lecture_processeur(in, DMA_BUF_SYNC_END);
++    return ret;
+ }
+ 
+ static int scale_g2d_filter_frame(AVFilterLink *inlink, AVFrame *in)

@@ -1,0 +1,508 @@
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -841,18 +841,21 @@
+ };
+ 
+ static void apply_window_and_mdct(AACEncContext *s, SingleChannelElement *sce,
+-                                  float *audio)
++                                  float *audio, int thread)
+ {
+     int i;
+     float *output = sce->ret_buf;
++    /* ProtoFlix: each thread its own transforms (same tables, same output) */
++    AVTXContext *m1024 = thread ? s->mdct1024_t[thread] : s->mdct1024;
++    AVTXContext *m128  = thread ? s->mdct128_t[thread]  : s->mdct128;
+ 
+     apply_window[sce->ics.window_sequence[0]](s->fdsp, sce, audio);
+ 
+     if (sce->ics.window_sequence[0] != EIGHT_SHORT_SEQUENCE)
+-        s->mdct1024_fn(s->mdct1024, sce->coeffs, output, sizeof(float));
++        s->mdct1024_fn(m1024, sce->coeffs, output, sizeof(float));
+     else
+         for (i = 0; i < 1024; i += 128)
+-            s->mdct128_fn(s->mdct128, &sce->coeffs[i], output + i*2, sizeof(float));
++            s->mdct128_fn(m128, &sce->coeffs[i], output + i*2, sizeof(float));
+     memcpy(audio, audio + 1024, sizeof(audio[0]) * 1024);
+     memcpy(sce->pcoeffs, sce->coeffs, sizeof(sce->pcoeffs));
+ }
+@@ -1494,14 +1497,152 @@
+     }
+ }
+ 
++/* ProtoFlix (0030): the first loop of aac_encode_frame, in jobs. Element i:
++ * the window decision (both channels of a pair together). Channel c: the rest
++ * of the loop, then the psy model's per-channel part. Each job reads and
++ * writes only its element or channel (its samples, coefficients, ics, psy
++ * channel state, transform); the window jobs all run before the channel jobs. */
++typedef struct AACPrepWork {
++    AACEncContext *s;
++    const AVFrame *frame;
++    FFPsyWindowInfo *windows;
++    int el_start[AAC_MAX_CHANNELS];
++    int ch_el[AAC_MAX_CHANNELS], ch_idx[AAC_MAX_CHANNELS], nch;
++    int pre;   ///< on the threads, with the psy model's part ahead
++    atomic_int error;
++} AACPrepWork;
++
++static void prep_window_job(void *priv, int i, int thread)
++{
++    AACPrepWork *pw = priv;
++    AACEncContext *s = pw->s;
++    float **samples = s->planar_samples;
++    const int start_ch = pw->el_start[i];
++    const int tag   = s->chan_map[i+1];
++    const int chans = tag == TYPE_CPE ? 2 : 1;
++    ChannelElement *cpe = &s->cpe[i];
++    FFPsyWindowInfo *wi = pw->windows + start_ch;
++    int wi_paired = 0;
++
++    /* Synced pair windows: decide both channels of a CPE together so
++     * their block switching never diverges (see psy window_pair). */
++    if (chans == 2 && tag != TYPE_LFE && s->psy.model->window_pair && pw->frame) {
++        const float *ov0 = &samples[start_ch][0],     *ov1 = &samples[start_ch + 1][0];
++        s->psy.model->window_pair(&s->psy,
++                                  ov0 + 1024, ov0 + 1024 + 448 + 64,
++                                  ov1 + 1024, ov1 + 1024 + 448 + 64,
++                                  start_ch, start_ch + 1,
++                                  cpe->ch[0].ics.window_sequence[0],
++                                  cpe->ch[1].ics.window_sequence[0],
++                                  wi);
++        wi_paired = 1;
++    }
++    for (int ch = 0; ch < chans; ch++) {
++        IndividualChannelStream *ics = &cpe->ch[ch].ics;
++        float *samples2 = &samples[start_ch + ch][0] + 1024;
++        const float *la = pw->frame ? samples2 + (448+64) : NULL;
++        if (tag == TYPE_LFE) {
++            wi[ch].window_type[0] = wi[ch].window_type[1] = ONLY_LONG_SEQUENCE;
++            wi[ch].window_shape   = 0;
++            wi[ch].num_windows    = 1;
++            wi[ch].grouping[0]    = 1;
++            wi[ch].clipping[0]    = 0;
++
++            /* Only the lowest 12 coefficients are used in a LFE channel.
++             * The expression below results in only the bottom 8 coefficients
++             * being used for 11.025kHz to 16kHz sample rates.
++             */
++            ics->num_swb = s->samplerate_index >= 8 ? 1 : 3;
++        } else if (!wi_paired) {
++            wi[ch] = s->psy.model->window(&s->psy, samples2, la, start_ch + ch,
++                                          ics->window_sequence[0]);
++        }
++    }
++}
++
++static void prep_channel_job(void *priv, int c, int thread)
++{
++    AACPrepWork *pw = priv;
++    AACEncContext *s = pw->s;
++    const int i = pw->ch_el[c], ch = pw->ch_idx[c];
++    const int start_ch = pw->el_start[i];
++    const int tag = s->chan_map[i+1];
++    ChannelElement *cpe = &s->cpe[i];
++    SingleChannelElement *sce = &cpe->ch[ch];
++    IndividualChannelStream *ics = &sce->ics;
++    FFPsyWindowInfo *wi = pw->windows + start_ch;
++    float *overlap = &s->planar_samples[start_ch + ch][0];
++    float clip_avoidance_factor;
++    int w, k;
++
++    ics->window_sequence[1] = ics->window_sequence[0];
++    ics->window_sequence[0] = wi[ch].window_type[0];
++    ics->use_kb_window[1]   = ics->use_kb_window[0];
++    ics->use_kb_window[0]   = wi[ch].window_shape;
++    ics->num_windows        = wi[ch].num_windows;
++    ics->swb_sizes          = s->psy.bands    [ics->num_windows == 8];
++    ics->num_swb            = tag == TYPE_LFE ? ics->num_swb : s->psy.num_bands[ics->num_windows == 8];
++    ics->max_sfb            = FFMIN(ics->max_sfb, ics->num_swb);
++    ics->swb_offset         = wi[ch].window_type[0] == EIGHT_SHORT_SEQUENCE ?
++                                ff_swb_offset_128 [s->samplerate_index]:
++                                ff_swb_offset_1024[s->samplerate_index];
++    ics->tns_max_bands      = wi[ch].window_type[0] == EIGHT_SHORT_SEQUENCE ?
++                                ff_tns_max_bands_128 [s->samplerate_index]:
++                                ff_tns_max_bands_1024[s->samplerate_index];
++
++    for (w = 0; w < ics->num_windows; w++)
++        ics->group_len[w] = wi[ch].grouping[w];
++
++    /* Calculate input sample maximums and evaluate clipping risk */
++    clip_avoidance_factor = 0.0f;
++    for (w = 0; w < ics->num_windows; w++) {
++        const float *wbuf = overlap + w * 128;
++        const int wlen = 2048 / ics->num_windows;
++        float max = 0;
++        int j;
++        /* Pre-attenuating hot frames costs 0.45 dB of level accuracy on
++         * loud masters; float decoders don't clip, so the NMR coder
++         * keeps levels exact (ProtoFlix: and skips the measure). */
++        if (s->options.coder != AAC_CODER_NMR)
++            /* mdct input is 2 * output */
++            for (j = 0; j < wlen; j++)
++                max = FFMAX(max, fabsf(wbuf[j]));
++        wi[ch].clipping[w] = max;
++    }
++    for (w = 0; w < ics->num_windows; w++) {
++        if (wi[ch].clipping[w] > CLIP_AVOIDANCE_FACTOR) {
++            ics->window_clipping[w] = 1;
++            clip_avoidance_factor = FFMAX(clip_avoidance_factor, wi[ch].clipping[w]);
++        } else {
++            ics->window_clipping[w] = 0;
++        }
++    }
++    if (clip_avoidance_factor > CLIP_AVOIDANCE_FACTOR) {
++        ics->clip_avoidance_factor = CLIP_AVOIDANCE_FACTOR / clip_avoidance_factor;
++    } else {
++        ics->clip_avoidance_factor = 1.0f;
++    }
++
++    apply_window_and_mdct(s, sce, overlap, thread);
++
++    for (k = 0; k < 1024; k++) {
++        if (!(fabs(cpe->ch[ch].coeffs[k]) < 1E16)) { // Ensure headroom for energy calculation
++            atomic_store(&pw->error, 1);
++            return;
++        }
++    }
++    avoid_clipping(s, sce);
++
++    if (pw->pre && s->psy.model->analyze_pre)
++        s->psy.model->analyze_pre(&s->psy, start_ch + ch, sce->coeffs, &wi[ch]);
++}
++
+ static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+                             const AVFrame *frame, int *got_packet_ptr)
+ {
+     AACEncContext *s = avctx->priv_data;
+-    float **samples = s->planar_samples, *samples2, *la, *overlap;
+     ChannelElement *cpe;
+     SingleChannelElement *sce;
+-    IndividualChannelStream *ics;
+     int i, its, ch, w, chans, tag, start_ch, ret, frame_bits;
+     int target_bits, rate_bits, too_many_bits, too_few_bits;
+     int ms_mode = 0, is_mode = 0, tns_mode = 0, pred_mode = 0;
+@@ -1522,116 +1663,42 @@
+     if (!avctx->frame_num)
+         return 0;
+ 
+-    start_ch = 0;
+-    for (i = 0; i < s->chan_map[0]; i++) {
+-        FFPsyWindowInfo* wi = windows + start_ch;
+-        tag      = s->chan_map[i+1];
+-        chans    = tag == TYPE_CPE ? 2 : 1;
+-        cpe      = &s->cpe[i];
+-        {
+-            int wi_paired = 0;
+-            /* Synced pair windows: decide both channels of a CPE together so
+-             * their block switching never diverges (see psy window_pair). */
+-            if (chans == 2 && tag != TYPE_LFE && s->psy.model->window_pair && frame) {
+-                const float *ov0 = &samples[start_ch][0],     *ov1 = &samples[start_ch + 1][0];
+-                s->psy.model->window_pair(&s->psy,
+-                                          ov0 + 1024, ov0 + 1024 + 448 + 64,
+-                                          ov1 + 1024, ov1 + 1024 + 448 + 64,
+-                                          start_ch, start_ch + 1,
+-                                          cpe->ch[0].ics.window_sequence[0],
+-                                          cpe->ch[1].ics.window_sequence[0],
+-                                          wi);
+-                wi_paired = 1;
+-            }
++    /* ProtoFlix (0030): the window decisions, transforms and the psy model's
++     * per-channel part, each element and channel on its own: on the band
++     * curves' threads when there are some (prep_*_job below) */
++    {
++        AACPrepWork pw = { .s = s, .frame = frame, .windows = windows };
++        int nel = s->chan_map[0];
++        start_ch = 0;
++        for (i = 0; i < nel; i++) {
++            chans = s->chan_map[i+1] == TYPE_CPE ? 2 : 1;
++            pw.el_start[i] = start_ch;
+             for (ch = 0; ch < chans; ch++) {
+-            int k;
+-            float clip_avoidance_factor;
+-            sce = &cpe->ch[ch];
+-            ics = &sce->ics;
+-            s->cur_channel = start_ch + ch;
+-            overlap  = &samples[s->cur_channel][0];
+-            samples2 = overlap + 1024;
+-            la       = samples2 + (448+64);
+-            if (!frame)
+-                la = NULL;
+-            if (tag == TYPE_LFE) {
+-                wi[ch].window_type[0] = wi[ch].window_type[1] = ONLY_LONG_SEQUENCE;
+-                wi[ch].window_shape   = 0;
+-                wi[ch].num_windows    = 1;
+-                wi[ch].grouping[0]    = 1;
+-                wi[ch].clipping[0]    = 0;
+-
+-                /* Only the lowest 12 coefficients are used in a LFE channel.
+-                 * The expression below results in only the bottom 8 coefficients
+-                 * being used for 11.025kHz to 16kHz sample rates.
+-                 */
+-                ics->num_swb = s->samplerate_index >= 8 ? 1 : 3;
+-            } else if (!wi_paired) {
+-                wi[ch] = s->psy.model->window(&s->psy, samples2, la, s->cur_channel,
+-                                              ics->window_sequence[0]);
++                pw.ch_el[pw.nch]  = i;
++                pw.ch_idx[pw.nch] = ch;
++                pw.nch++;
+             }
+-            ics->window_sequence[1] = ics->window_sequence[0];
+-            ics->window_sequence[0] = wi[ch].window_type[0];
+-            ics->use_kb_window[1]   = ics->use_kb_window[0];
+-            ics->use_kb_window[0]   = wi[ch].window_shape;
+-            ics->num_windows        = wi[ch].num_windows;
+-            ics->swb_sizes          = s->psy.bands    [ics->num_windows == 8];
+-            ics->num_swb            = tag == TYPE_LFE ? ics->num_swb : s->psy.num_bands[ics->num_windows == 8];
+-            ics->max_sfb            = FFMIN(ics->max_sfb, ics->num_swb);
+-            ics->swb_offset         = wi[ch].window_type[0] == EIGHT_SHORT_SEQUENCE ?
+-                                        ff_swb_offset_128 [s->samplerate_index]:
+-                                        ff_swb_offset_1024[s->samplerate_index];
+-            ics->tns_max_bands      = wi[ch].window_type[0] == EIGHT_SHORT_SEQUENCE ?
+-                                        ff_tns_max_bands_128 [s->samplerate_index]:
+-                                        ff_tns_max_bands_1024[s->samplerate_index];
+-
+-            for (w = 0; w < ics->num_windows; w++)
+-                ics->group_len[w] = wi[ch].grouping[w];
+-
+-            /* Calculate input sample maximums and evaluate clipping risk */
+-            clip_avoidance_factor = 0.0f;
+-            for (w = 0; w < ics->num_windows; w++) {
+-                const float *wbuf = overlap + w * 128;
+-                const int wlen = 2048 / ics->num_windows;
+-                float max = 0;
+-                int j;
+-                /* mdct input is 2 * output */
+-                for (j = 0; j < wlen; j++)
+-                    max = FFMAX(max, fabsf(wbuf[j]));
+-                wi[ch].clipping[w] = max;
+-            }
+-            /* Pre-attenuating hot frames costs 0.45 dB of level accuracy on
+-             * loud masters; float decoders don't clip, so the NMR coder
+-             * keeps levels exact. */
+-            if (s->options.coder == AAC_CODER_NMR)
+-                for (w = 0; w < ics->num_windows; w++)
+-                    wi[ch].clipping[w] = 0;
+-            for (w = 0; w < ics->num_windows; w++) {
+-                if (wi[ch].clipping[w] > CLIP_AVOIDANCE_FACTOR) {
+-                    ics->window_clipping[w] = 1;
+-                    clip_avoidance_factor = FFMAX(clip_avoidance_factor, wi[ch].clipping[w]);
+-                } else {
+-                    ics->window_clipping[w] = 0;
+-                }
+-            }
+-            if (clip_avoidance_factor > CLIP_AVOIDANCE_FACTOR) {
+-                ics->clip_avoidance_factor = CLIP_AVOIDANCE_FACTOR / clip_avoidance_factor;
+-            } else {
+-                ics->clip_avoidance_factor = 1.0f;
+-            }
+-
+-            apply_window_and_mdct(s, sce, overlap);
+-
+-            for (k = 0; k < 1024; k++) {
+-                if (!(fabs(cpe->ch[ch].coeffs[k]) < 1E16)) { // Ensure headroom for energy calculation
+-                    av_log(avctx, AV_LOG_ERROR, "Input contains (near) NaN/+-Inf\n");
+-                    return AVERROR(EINVAL);
+-                }
++            start_ch += chans;
++        }
++        atomic_init(&pw.error, 0);
++        /* a stereo pair gains nothing measurable from it: in line */
++        pw.pre = s->nmr_pool && nel > 1 && pw.nch > 2;
++        if (pw.pre) {
++            ff_aac_pool_run(s->nmr_pool, prep_window_job, &pw, nel, 1);
++            ff_aac_pool_run(s->nmr_pool, prep_channel_job, &pw, pw.nch, 1);
++        } else {
++            for (i = 0; i < nel; i++) {
++                prep_window_job(&pw, i, 0);
++                for (ch = 0; ch < pw.nch; ch++)
++                    if (pw.ch_el[ch] == i)
++                        prep_channel_job(&pw, ch, 0);
+             }
+-            avoid_clipping(s, sce);
+         }
++        s->cur_channel = start_ch - 1;
++        if (atomic_load(&pw.error)) {
++            av_log(avctx, AV_LOG_ERROR, "Input contains (near) NaN/+-Inf\n");
++            return AVERROR(EINVAL);
+         }
+-        start_ch += chans;
+     }
+     if ((ret = ff_alloc_packet(avctx, avpkt, 8192 * s->channels)) < 0)
+         return ret;
+@@ -1972,6 +2039,10 @@
+ 
+     av_tx_uninit(&s->mdct1024);
+     av_tx_uninit(&s->mdct128);
++    for (int t = 0; t < AAC_NMR_MAX_THREADS; t++) {
++        av_tx_uninit(&s->mdct1024_t[t]);
++        av_tx_uninit(&s->mdct128_t[t]);
++    }
+     ff_psy_end(&s->psy);
+     ff_lpc_end(&s->lpc);
+     av_freep(&s->buffer.samples);
+@@ -2018,7 +2089,17 @@
+             /* ProtoFlix: the band curves on up to 4 threads (0: one per
+              * processor). Their output does not depend on how many. */
+             int nt = avctx->thread_count > 0 ? avctx->thread_count : av_cpu_count();
+-            nt = FFMIN(nt, 4);
++            nt = FFMIN(nt, AAC_NMR_MAX_THREADS);
++            for (int t = 1; t < nt; t++) {
++                float scale = 32768.0f;
++                av_tx_fn fn1024, fn128;
++                /* each thread its own context, called through the encoder
++                 * thread's functions: the same ones, checked */
++                if (av_tx_init(&s->mdct1024_t[t], &fn1024, AV_TX_FLOAT_MDCT, 0, 1024, &scale, 0) < 0 ||
++                    av_tx_init(&s->mdct128_t[t],  &fn128,  AV_TX_FLOAT_MDCT, 0, 128,  &scale, 0) < 0 ||
++                    fn1024 != s->mdct1024_fn || fn128 != s->mdct128_fn)
++                    nt = 1;
++            }
+             if (nt > 1 && aac_pool_init(&s->nmr_pool, nt) < 0)
+                 s->nmr_pool = NULL; /* one thread then */
+         }
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -293,6 +293,9 @@
+     av_tx_fn mdct1024_fn;
+     AVTXContext *mdct128;                        ///< short (128 samples) frame transform context
+     av_tx_fn mdct128_fn;
++#define AAC_NMR_MAX_THREADS 4
++    AVTXContext *mdct1024_t[AAC_NMR_MAX_THREADS]; ///< ProtoFlix: the transforms of nmr_pool's other threads ([0] unused)
++    AVTXContext *mdct128_t[AAC_NMR_MAX_THREADS];
+     AVFloatDSPContext *fdsp;
+     AACPCEInfo pce;                              ///< PCE data, if needed
+     float *planar_samples[16];                   ///< saved preprocessed input
+--- a/libavcodec/aacpsy.c
++++ b/libavcodec/aacpsy.c
+@@ -203,6 +203,11 @@
+     /* rate-loop re-analysis rewind state, see psy_3gpp_analyze() */
+     int64_t    rc_frame_num;             ///< frame this channel last saved rewind state for
+     AacPsyBand rc_prev_band[128];        ///< prev_band as it was entering the frame
++
++    /* ProtoFlix: psy_3gpp_analyze_pre()'s result, for the frame pre_frame */
++    int        pre_ok;
++    int64_t    pre_frame;
++    float      pre_pe, pre_a, pre_active_lines;
+ }AacPsyChannel;
+ 
+ /**
+@@ -727,15 +732,18 @@
+ 
+ /**
+  * Calculate band thresholds as suggested in 3GPP TS26.403
++ * ProtoFlix: first part, this channel alone (energies, spreading, threshold
++ * in quiet, pre-echo control, perceptual entropy); out = pe, a, active lines.
+  */
+-static void psy_3gpp_analyze_channel(FFPsyContext *ctx, int channel,
+-                                     const float *coefs, const FFPsyWindowInfo *wi)
++static void psy_3gpp_analyze_channel_a(FFPsyContext *ctx, int channel,
++                                       const float *coefs, const FFPsyWindowInfo *wi,
++                                       float out[3])
+ {
+     AacPsyContext *pctx = (AacPsyContext*) ctx->model_priv_data;
+     AacPsyChannel *pch  = &pctx->ch[channel];
+-    int i, w, g;
+-    float desired_bits, desired_pe, delta_pe, reduction= NAN, spread_en[128] = {0};
+-    float a = 0.0f, active_lines = 0.0f, norm_fac = 0.0f;
++    int w, g;
++    float spread_en[128] = {0};
++    float a = 0.0f, active_lines = 0.0f;
+     float pe = pctx->chan_bitrate > 32000 ? 0.0f : FFMAX(50.0f, 100.0f - pctx->chan_bitrate * 100.0f / 32000.0f);
+     const int      num_bands   = ctx->num_bands[wi->num_windows == 8];
+     const uint8_t *band_sizes  = ctx->bands[wi->num_windows == 8];
+@@ -806,6 +814,55 @@
+                 band->avoid_holes = PSY_3GPP_AH_INACTIVE;
+         }
+     }
++    out[0] = pe;
++    out[1] = a;
++    out[2] = active_lines;
++}
++
++/* ProtoFlix: the first part ahead, for analyze() to take up once. Reads only
++ * this channel's state; the one shared value it reads, min_snr > 1, cannot
++ * change in a frame (the further reduction only lowers it to PSY_SNR_1DB). */
++static void psy_3gpp_analyze_pre(FFPsyContext *ctx, int channel,
++                                 const float *coefs, const FFPsyWindowInfo *wi)
++{
++    AacPsyContext *pctx = (AacPsyContext*) ctx->model_priv_data;
++    AacPsyChannel *pch  = &pctx->ch[channel];
++    float out[3];
++
++    psy_3gpp_analyze_channel_a(ctx, channel, coefs, wi, out);
++    pch->pre_pe           = out[0];
++    pch->pre_a            = out[1];
++    pch->pre_active_lines = out[2];
++    pch->pre_frame        = ctx->avctx->frame_num;
++    pch->pre_ok           = 1;
++}
++
++/* the rest, in channel order (the bit reservoir and PE history are shared) */
++static void psy_3gpp_analyze_channel(FFPsyContext *ctx, int channel,
++                                     const float *coefs, const FFPsyWindowInfo *wi,
++                                     int first_run)
++{
++    AacPsyContext *pctx = (AacPsyContext*) ctx->model_priv_data;
++    AacPsyChannel *pch  = &pctx->ch[channel];
++    int i, w, g;
++    float desired_bits, desired_pe, delta_pe, reduction= NAN;
++    float a, active_lines, norm_fac = 0.0f, pe;
++    const int      num_bands   = ctx->num_bands[wi->num_windows == 8];
++    const uint8_t *band_sizes  = ctx->bands[wi->num_windows == 8];
++    AacPsyCoeffs  *coeffs      = pctx->psy_coef[wi->num_windows == 8];
++
++    if (first_run && pch->pre_ok && pch->pre_frame == ctx->avctx->frame_num) {
++        pe           = pch->pre_pe;
++        a            = pch->pre_a;
++        active_lines = pch->pre_active_lines;
++    } else {
++        float out[3];
++        psy_3gpp_analyze_channel_a(ctx, channel, coefs, wi, out);
++        pe           = out[0];
++        a            = out[1];
++        active_lines = out[2];
++    }
++    pch->pre_ok = 0;
+ 
+     /* 5.6.1.3.2 "Calculation of the desired perceptual entropy" */
+     ctx->ch[channel].entropy = pe;
+@@ -1019,13 +1076,14 @@
+ 
+     for (ch = 0; ch < group->num_ch; ch++) {
+         AacPsyChannel *pch = &pctx->ch[channel + ch];
+-        if (ctx->avctx->frame_num != pch->rc_frame_num) {
++        int first_run = ctx->avctx->frame_num != pch->rc_frame_num;
++        if (first_run) {
+             pch->rc_frame_num = ctx->avctx->frame_num;
+             memcpy(pch->rc_prev_band, pch->prev_band, sizeof(pch->prev_band));
+         } else {
+             memcpy(pch->prev_band, pch->rc_prev_band, sizeof(pch->prev_band));
+         }
+-        psy_3gpp_analyze_channel(ctx, channel + ch, coeffs[ch], &wi[ch]);
++        psy_3gpp_analyze_channel(ctx, channel + ch, coeffs[ch], &wi[ch], first_run);
+     }
+ }
+ 
+@@ -1445,6 +1503,7 @@
+     .init    = psy_3gpp_init,
+     .window  = psy_lame_window,
+     .analyze = psy_3gpp_analyze,
++    .analyze_pre = psy_3gpp_analyze_pre,
+     .end     = psy_3gpp_end,
+     .window_pair = psy_lame_window_pair,
+ };
+--- a/libavcodec/psymodel.h
++++ b/libavcodec/psymodel.h
+@@ -152,6 +152,14 @@
+      */
+     void (*analyze)(FFPsyContext *ctx, int channel, const float **coeffs, const FFPsyWindowInfo *wi);
+ 
++    /**
++     * ProtoFlix: the part of analyze() that depends on this channel alone
++     * (energies, spreading, perceptual entropy), done ahead for one channel
++     * of the current frame, on any thread; analyze() then takes it up once.
++     * Optional.
++     */
++    void (*analyze_pre)(FFPsyContext *ctx, int channel, const float *coeffs, const FFPsyWindowInfo *wi);
++
+     void (*end)    (FFPsyContext *apc);
+ } FFPsyModel;
+ 

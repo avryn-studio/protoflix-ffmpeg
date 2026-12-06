@@ -1,0 +1,86 @@
+diff --git a/libavcodec/nvdec.c b/libavcodec/nvdec.c
+--- a/libavcodec/nvdec.c
++++ b/libavcodec/nvdec.c
+@@ -60,6 +60,13 @@
+ 
+     int unsafe_output;
+     int opaque_output;
++    /*
++     * ProtoFlix (0094): in copy mode, one frame at a time leaves mapped,
++     * without its copy; the second output surface stays for the copy of the
++     * others. nb_direct counts the frames out that way, still mapped.
++     */
++    int        direct;
++    atomic_int nb_direct;
+ #ifdef NVDEC_HAVE_OPAQUE_OUTPUT_SUPPORT
+     atomic_int *surface_in_use;
+     int          num_surfaces;
+@@ -672,7 +679,16 @@
+                NVDEC_MAX_DECODE_SURFACES);
+     }
+     params.ulNumDecodeSurfaces = FFMIN(decode_pool_size, NVDEC_MAX_DECODE_SURFACES);
+-    params.ulNumOutputSurfaces = opaque_output ? 0 : (unsafe_output ? FFMIN(frames_ctx->initial_pool_size, 64) : 1);
++    /*
++     * ProtoFlix (0094): two output surfaces in copy mode instead of one, so a
++     * frame can leave mapped, without the copy of a whole picture into the
++     * real frames pool (25 MB in 4K P010), while the other surface serves the
++     * copy of any frame that follows before it is released. The card's memory
++     * is the same: the copy's frame is no longer allocated. RTX 3050, six 4K
++     * HDR10 conversions at once: 2 to 3 % faster, the same packets
++     * (engine/ffmpeg/README.md).
++     */
++    params.ulNumOutputSurfaces = opaque_output ? 0 : (unsafe_output ? FFMIN(frames_ctx->initial_pool_size, 64) : 2);
+ 
+     ret = nvdec_decoder_create(&ctx->decoder, frames_ctx->device_ref, &params, avctx);
+     if (ret < 0)
+@@ -680,6 +696,8 @@
+ 
+     decoder = ctx->decoder;
+     decoder->unsafe_output = unsafe_output;
++    decoder->direct = !opaque_output && !unsafe_output;
++    atomic_init(&decoder->nb_direct, 0);
+     decoder->opaque_output = opaque_output;
+ 
+ #ifdef NVDEC_HAVE_OPAQUE_OUTPUT_SUPPORT
+@@ -782,6 +800,8 @@
+     CHECK_CU(decoder->cudl->cuCtxPopCurrent(&dummy));
+ 
+ finish:
++    if (unmap_data->direct)
++        atomic_fetch_sub_explicit(&decoder->nb_direct, 1, memory_order_acq_rel);
+     av_refstruct_unref(&unmap_data->idx_ref);
+     av_refstruct_unref(&unmap_data->ref_idx_ref);
+     av_refstruct_unref(&unmap_data->decoder);
+@@ -955,6 +975,12 @@
+ 
+     unmap_data->idx = cf->idx;
+     unmap_data->decoder = av_refstruct_ref(cf->decoder);
++    if (decoder->direct) {
++        if (atomic_fetch_add_explicit(&decoder->nb_direct, 1, memory_order_acq_rel) < 1)
++            unmap_data->direct = 1;
++        else
++            atomic_fetch_sub_explicit(&decoder->nb_direct, 1, memory_order_acq_rel);
++    }
+ 
+     av_pix_fmt_get_chroma_sub_sample(hwctx->sw_format, &shift_h, &shift_v);
+     for (i = 0; frame->linesize[i]; i++) {
+@@ -972,7 +998,7 @@
+ finish:
+     CHECK_CU(decoder->cudl->cuCtxPopCurrent(&dummy));
+ 
+-    if (ret < 0 || decoder->unsafe_output)
++    if (ret < 0 || decoder->unsafe_output || (unmap_data && unmap_data->direct))
+         return ret;
+ 
+     return av_frame_make_writable(frame);
+diff --git a/libavcodec/nvdec.h b/libavcodec/nvdec.h
+--- a/libavcodec/nvdec.h
++++ b/libavcodec/nvdec.h
+@@ -63,6 +63,7 @@
+     unsigned int *idx_ref;         ///< RefStruct reference
+     unsigned int *ref_idx_ref;     ///< RefStruct reference
+     struct NVDECDecoder  *decoder; ///< RefStruct reference
++    int direct;                    ///< ProtoFlix (0094): out mapped, without a copy
+ } NVDECFrame;
+ 
+ typedef struct NVDECContext {

@@ -1,0 +1,118 @@
+--- a/libavcodec/aacencdsp.c
++++ b/libavcodec/aacencdsp.c
+@@ -80,6 +80,7 @@
+     s->abs_pow34        = abs_pow34_v;
+     s->quant_bands      = quantize_bands;
+     s->nmr_trellis_step = nmr_trellis_step_c;
++    s->nmr_trellis_fwd  = NULL;
+ 
+ #if ARCH_RISCV
+     ff_aacenc_dsp_init_riscv(s);
+--- a/libavcodec/aacencdsp.h
++++ b/libavcodec/aacencdsp.h
+@@ -30,6 +30,14 @@
+     void (*nmr_trellis_step)(float *dp, uint8_t *bp, const float *dpp,
+                              const float *node, const float *lamsf,
+                              int n_cur, int n_prev, int base, int step, int mdiff);
++
++    /* ProtoFlix: nmr_solve's whole forward pass at one lambda, rows of
++     * NMR_NCAND (nd, nb, bp); returns the cheapest last-band candidate.
++     * NULL: nmr_solve runs the steps one by one. */
++    int (*nmr_trellis_fwd)(uint8_t *bp, const float *nd, const int *nb,
++                           const int *blo, const int *bnc, int step,
++                           const int *act, int nact, float lam,
++                           const float *lamsf, int mdiff);
+ } AACEncDSPContext;
+ 
+ void ff_aacenc_dsp_init(AACEncDSPContext *s);
+--- a/libavcodec/aaccoder_nmr.h
++++ b/libavcodec/aaccoder_nmr.h
+@@ -195,7 +195,7 @@
+                        const float (*nd)[NMR_NCAND], const int (*nb)[NMR_NCAND],
+                        const int *blo, const int *bnc, int step,
+                        const int *act, int nact, int destbits, int *chosen,
+-                       float lo_l, float hi_l, int iters)
++                       float lo_l, float hi_l, int iters, int *bits)
+ {
+     float dp[NMR_NCAND], dpp[NMR_NCAND], node[NMR_NCAND];
+     float lamsf[2*SCALE_MAX_DIFF + 1];   /* lam*sfdiff bit cost, per lambda */
+@@ -210,26 +210,32 @@
+         for (int i = 0; i <= 2*SCALE_MAX_DIFF; i++)
+             lamsf[i] = lam * ff_aac_scalefactor_bits[i];   /* edge cost for this lambda */
+ 
+-        int b0 = act[0];
+-        for (int o = 0; o < bnc[b0]; o++)
+-            dp[o] = nd[b0][o] + lam * nb[b0][o];   /* anchor band node cost */
+-
+-        for (int k = 1; k < nact; k++) {
+-            int b = act[k], pb = act[k-1];
+-            memcpy(dpp, dp, sizeof(dp));
++        int beo = 0, b = act[nact-1];
++        if (s->aacdsp.nmr_trellis_fwd) {
++            /* ProtoFlix: the same forward pass in one call, without the copies */
++            beo = s->aacdsp.nmr_trellis_fwd(&bp[0][0], &nd[0][0], &nb[0][0], blo, bnc, step,
++                                            act, nact, lam, lamsf, SCALE_MAX_DIFF);
++        } else {
++            int b0 = act[0];
++            float bec = FLT_MAX;
++            for (int o = 0; o < bnc[b0]; o++)
++                dp[o] = nd[b0][o] + lam * nb[b0][o];   /* anchor band node cost */
++
++            for (int k = 1; k < nact; k++) {
++                int b = act[k], pb = act[k-1];
++                memcpy(dpp, dp, sizeof(dp));
++                for (int o = 0; o < bnc[b]; o++)
++                    node[o] = nd[b][o] + lam * nb[b][o];
++                /* dp[o] = node[o] + min_op(dpp[op] + edge cost) */
++                s->aacdsp.nmr_trellis_step(dp, bp[k], dpp, node, lamsf,
++                                           bnc[b], bnc[pb], blo[b] - blo[pb], step,
++                                           SCALE_MAX_DIFF);
++            }
++
++            /* backtrack */
+             for (int o = 0; o < bnc[b]; o++)
+-                node[o] = nd[b][o] + lam * nb[b][o];
+-            /* dp[o] = node[o] + min_op(dpp[op] + edge cost) */
+-            s->aacdsp.nmr_trellis_step(dp, bp[k], dpp, node, lamsf,
+-                                       bnc[b], bnc[pb], blo[b] - blo[pb], step,
+-                                       SCALE_MAX_DIFF);
++                if (dp[o] < bec) { bec = dp[o]; beo = o; }
+         }
+-
+-        /* backtrack */
+-        int beo = 0, b = act[nact-1];
+-        float bec = FLT_MAX;
+-        for (int o = 0; o < bnc[b]; o++)
+-            if (dp[o] < bec) { bec = dp[o]; beo = o; }
+         chosen[b] = beo;
+         for (int k = nact-1; k > 0; k--)
+             chosen[act[k-1]] = bp[k][chosen[act[k]]];
+@@ -241,8 +247,12 @@
+         for (int k = 1; k < nact; k++)
+             total += NMR_SFBITS((blo[act[k]]+chosen[act[k]]*step) - (blo[act[k-1]]+chosen[act[k-1]]*step));
+ 
+-        if (it == iters - 1)
++        if (it == iters - 1) {
++            /* ProtoFlix: the bits at the returned lambda, nmr_slot_bits' sum */
++            if (bits)
++                *bits = total;
+             break;
++        }
+ 
+         /* check if we went over budget, go coarser if we did */
+         if (total > destbits)
+@@ -617,11 +627,12 @@
+     int total = 0;
+     for (int k = 0; k < nsl; k++) {
+         NMRSlot *t = sl[k];
++        int bits;
+         if (!t->nact)
+             continue;
+         nmr_solve(s, s->nmr->nd[t->si], s->nmr->nb[t->si], t->blo, t->bnc, step,
+-                  t->act, t->nact, 0, t->chosen, lam, lam, 1);
+-        total += nmr_slot_bits(t, s->nmr->nb[t->si], step);
++                  t->act, t->nact, 0, t->chosen, lam, lam, 1, &bits);
++        total += bits;   /* = nmr_slot_bits(t, s->nmr->nb[t->si], step) */
+     }
+     return total;
+ }

@@ -1,0 +1,36 @@
+Banc ProtoFlix sous Windows (WSL)
+=================================
+
+Le banc tourne sous Linux : sous Windows, il passe par WSL (Linux intégré à
+Windows). Seul le processeur est mesuré.
+
+1. Installer WSL (une fois)
+   Dans PowerShell en administrateur :
+       wsl --install -d Ubuntu-24.04
+   Redémarrer si demandé. Au premier lancement d'Ubuntu, choisir un nom
+   d'utilisateur et un mot de passe Linux.
+   (Déjà installé ? « wsl -l -v » doit montrer une Ubuntu en version 2.)
+
+2. Préparer Ubuntu
+   Dans le terminal Ubuntu :
+       sudo apt update && sudo apt install -y libva2 libva-drm2
+
+3. Copier et décompresser le banc
+   Dans le dossier Linux, pas sur C: (dix fois plus lent depuis WSL). Si
+   l'archive est dans Téléchargements :
+       cp /mnt/c/Users/<ton nom Windows>/Downloads/protoflix-banc.tar.gz ~
+       cd ~ && tar xzf protoflix-banc.tar.gz && cd protoflix-banc
+
+4. Avant de lancer
+   - Fermer jeux, navigateur, logiciels de capture, tout ce qui travaille.
+   - Mode d'alimentation Windows : « Performances optimales ».
+   - Pendant le banc, ne rien faire sur le PC.
+
+5. Lancer (30 à 60 minutes, les ventilateurs vont souffler)
+       ./lancer.sh
+
+6. Renvoyer le résultat
+       cp resultats-*.txt /mnt/c/Users/<ton nom Windows>/Desktop/
+   Le fichier est sur le Bureau.
+
+Pour tout retirer ensuite : « rm -rf ~/protoflix-banc » dans Ubuntu.

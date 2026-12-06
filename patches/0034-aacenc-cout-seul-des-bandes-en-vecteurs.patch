@@ -1,0 +1,62 @@
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -206,6 +206,7 @@
+ OBJS-$(CONFIG_AAC_ENCODER)             += aacenc.o aaccoder.o aacenctab.o    \
+                                           aacpsy.o aactab.o aacencdsp.o \
+                                           aacenc_trellis_protoflix.o \
++                                          aacenc_cost_protoflix.o \
+                                           aacenc_is.o \
+                                           aacenc_tns.o \
+                                           psymodel.o kbdwin.o \
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -161,6 +161,18 @@
+ extern const AACCoefficientsEncoder ff_aac_coders[];
+ 
+ void ff_aac_coder_init_tables(void);
++/* ProtoFlix (0034): a band's cost alone, the same result as
++ * ff_quantize_and_encode_band_cost (aacenc_cost_protoflix.c). Unsigned pair
++ * books (7 to 11) in x86 vectors; books 1 to 6 without the energy's chain.
++ * NULL where there are none. */
++typedef float (*ff_aac_cost_pairs_func)(const float *in, const int *qcoefs, int size,
++                                        int esc, int cb, float Q, float IQ, float clipped,
++                                        float rounding, float lambda, float uplim, int *bits);
++typedef float (*ff_aac_cost_small_func)(const float *in, const int *qcoefs, int size, int cb,
++                                        float IQ, float lambda, float uplim, int *bits);
++extern ff_aac_cost_pairs_func ff_aac_cost_pairs_protoflix;
++extern ff_aac_cost_small_func ff_aac_cost_small_protoflix;
++void ff_aac_cost_init_protoflix(const float *esc_pow43);
+ /* ProtoFlix: the threads of the band curves (aacenc.c): runs fn(priv, job,
+  * thread) for job in [0, nb_jobs), the calling thread included (thread 0);
+  * wake = 0: only the helpers still waiting for work take part */
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -180,6 +180,7 @@
+ {
+     for (int c = 0; c < FF_ARRAY_ELEMS(esc_pow43); c++)
+         esc_pow43[c] = c * cbrtf(c);
++    ff_aac_cost_init_protoflix(esc_pow43);
+ #if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
+     /* the first coefficient of the vector (q, 0): index q * range */
+     for (int cb = 7; cb <= 11; cb++)
+@@ -246,6 +247,9 @@
+     } else {
+         off = aac_cb_maxval[cb];
+     }
++    /* ProtoFlix (0034): books 1 to 6, the cost alone (the band curves) */
++    if ((!BT_PAIR || !BT_UNSIGNED) && !BT_ESC && !pb && !out && !energy && ff_aac_cost_small_protoflix)
++        return ff_aac_cost_small_protoflix(in, qcoefs, size, cb, IQ, lambda, uplim, bits);
+     /* ProtoFlix: the cost alone, for unsigned books (the band curves) */
+     if (BT_UNSIGNED && !pb && !out) {
+ #if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
+@@ -255,6 +259,10 @@
+                                    ff_aac_spectral_bits[cb-1], book_vals[cb], esc_pow43,
+                                    Q, IQ, CLIPPED_ESCAPE, ROUNDING, lambda, uplim, bits);
+ #endif
++        /* (0034) pairs, no energy asked (the curves): in x86 vectors */
++        if (BT_PAIR && !energy && ff_aac_cost_pairs_protoflix)
++            return ff_aac_cost_pairs_protoflix(in, qcoefs, size, BT_ESC, cb, Q, IQ, CLIPPED_ESCAPE,
++                                               ROUNDING, lambda, uplim, bits);
+         const int range = aac_cb_range[cb];
+         const uint8_t *sbits = ff_aac_spectral_bits[cb-1];
+         const float *cvec = ff_aac_codebook_vectors[cb-1];

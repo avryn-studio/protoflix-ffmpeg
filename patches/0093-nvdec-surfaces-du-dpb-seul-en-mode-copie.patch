@@ -1,0 +1,23 @@
+diff --git a/libavcodec/nvdec.c b/libavcodec/nvdec.c
+--- a/libavcodec/nvdec.c
++++ b/libavcodec/nvdec.c
+@@ -463,6 +463,19 @@
+ #endif
+ 
+     decode_pool_size = frames_ctx->initial_pool_size;
++    /*
++     * ProtoFlix (0093): in copy mode, each frame is copied out of its decode
++     * surface when it is output, so the surfaces hold only the frames the
++     * decoder keeps: its DPB, plus the picture being decoded (MPEG-2 declares
++     * 2 and needs 3 with B-frames, VP9 its 8 references), plus one per frame
++     * thread (decode.c). The 3 work surfaces of the dummy pool and
++     * extra_hw_frames (2 from the ffmpeg tool, for its queues) are for frames
++     * held downstream, which are the copies. Each 4K P010 surface is 25 MB of
++     * the card's memory: 100 MB less per 4K HDR conversion on an RTX 3050, the
++     * same frames bit for bit (engine/ffmpeg/README.md).
++     */
++    if (need_real_hwframes && !opaque_output && !unsafe_output)
++        decode_pool_size = FFMAX(decode_pool_size - 3 - FFMAX(avctx->extra_hw_frames, 0) + 1, 2);
+ #ifdef NVDEC_HAVE_OPAQUE_OUTPUT_SUPPORT
+     if (opaque_output) {
+         if (unsafe_output) {

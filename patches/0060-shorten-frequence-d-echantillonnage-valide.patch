@@ -1,0 +1,17 @@
+--- a/libavcodec/shorten.c
++++ b/libavcodec/shorten.c
+@@ -508,6 +508,14 @@
+     }
+
+ end:
++    /* ProtoFlix: the rate comes from the embedded WAVE or AIFF header (a
++     * 32-bit field, or a float made integer), else from the container. Zero
++     * or negative, every frame was refused by decode.c as invalid, "This is a
++     * bug" and AVERROR_BUG (found by tools/target_dec_fuzzer.c). */
++    if (s->avctx->sample_rate <= 0) {
++        av_log(s->avctx, AV_LOG_ERROR, "invalid sample rate: %d\n", s->avctx->sample_rate);
++        return AVERROR_INVALIDDATA;
++    }
+
+     if ((ret = allocate_buffers(s)) < 0)
+         return ret;

@@ -1,0 +1,66 @@
+From 9839ba5fdfe875284c6b4cfe2003bdcc15d5c88c Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Wed, 7 Oct 2026 13:57:34 +0000
+Subject: [PATCH 6/6] avcodec/v4l2m2m_enc: pas de blocage en fin de flux
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Deux cas laissaient ffmpeg bloqué dans poll() pour toujours, ce qui fige
+une session de transcodage Jellyfin :
+- fin de flux sans aucune image (saut « -ss » au-delà de la fin, flux brut
+  non indexable, filtre qui ne rend rien) : ENCODER_CMD STOP était envoyé à
+  une instance jamais démarrée, puis ffmpeg attendait un dernier tampon
+  qui ne vient pas. On rend maintenant AVERROR_EOF directement ;
+- pilote qui ne rend jamais le tampon V4L2_BUF_FLAG_LAST pendant la
+  vidange : au bout de 5 s sans paquet, avertissement et fin du flux.
+---
+ libavcodec/v4l2_m2m_enc.c | 28 +++++++++++++++++++++++++++-
+ 1 file changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index 63b66f4f..3dbdd04f 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -308,6 +308,15 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+ 
+         if (ret == AVERROR_EOF)
+             frame = NULL;
++
++        /* fin de flux sans aucune image reçue (« -ss » au-delà de la fin,
++         * flux vide) : rien à vider ; sinon ENCODER_CMD STOP sur une
++         * instance jamais démarrée laisserait le poll() sans réponse */
++        if (!frame && !output->streamon) {
++            s->draining = 1;
++            capture->done = 1;
++            return AVERROR_EOF;
++        }
+     }
+ 
+     ret = v4l2_send_frame(avctx, frame);
+@@ -334,7 +343,24 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+     }
+ 
+ dequeue:
+-    ret = ff_v4l2_context_dequeue_packet(capture, avpkt);
++    /* En vidange, le pilote doit rendre le dernier tampon (V4L2_BUF_FLAG_LAST) ;
++     * s'il ne le fait pas, mieux vaut finir que bloquer (Jellyfin attendrait
++     * indéfiniment le segment). */
++    if (s->draining && !capture->done) {
++        int64_t deadline = av_gettime_relative() + 5000000;
++
++        do {
++            ret = ff_v4l2_context_dequeue_packet_timeout(capture, avpkt, 500);
++        } while (ret == AVERROR(EAGAIN) && !capture->done &&
++                 av_gettime_relative() < deadline);
++        if (ret == AVERROR(EAGAIN)) {
++            av_log(avctx, AV_LOG_WARNING, "no end-of-stream buffer from the "
++                   "driver after 5 s, ending the stream\n");
++            capture->done = 1;
++            ret = AVERROR_EOF;
++        }
++    } else
++        ret = ff_v4l2_context_dequeue_packet(capture, avpkt);
+     if (!ret && avpkt->size && avctx->extradata_size && !s->extradata_checked) {
+         s->extradata_checked = 1;
+         v4l2_check_extradata(avctx, avpkt);

@@ -1,0 +1,306 @@
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -28,9 +28,9 @@
+  *              TODOs:
+  * add sane pulse detection
+  ***********************************/
+-#include "libavutil/slicethread.h"
+ #include "libavutil/cpu.h"
+ #include <float.h>
++#include <stdatomic.h>
+ #include <math.h>
+ 
+ #include "libavutil/channel_layout.h"
+@@ -39,6 +39,7 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/thread.h"
++#include "libavutil/time.h"
+ #include "avcodec.h"
+ #include "codec_internal.h"
+ #include "encode.h"
+@@ -557,6 +558,212 @@
+     return 0;
+ }
+ 
++/* ProtoFlix (0028): the threads of the nmr coder's band curves. A frame of
++ * 5.1 starts a dozen short runs of jobs (tens of microseconds each); with a
++ * condition variable per run, the helpers were woken by the kernel at every
++ * run, and the encoder thread did most of the jobs alone while they woke up.
++ * Here a helper waits for the next run for AAC_POOL_SPIN_US microseconds
++ * before it sleeps, and the end of a run is counted in jobs, so the encoder
++ * thread never waits for a helper that has nothing left to do. Which thread
++ * computes a job changes nothing in what it computes. */
++#if HAVE_THREADS
++
++#define AAC_POOL_MAX     16
++#define AAC_POOL_SPIN_US 15
++
++#if ARCH_X86 && defined(__GNUC__)
++#define AAC_POOL_PAUSE() __builtin_ia32_pause()
++#elif ARCH_AARCH64 && defined(__GNUC__)
++#define AAC_POOL_PAUSE() __asm__ volatile("yield" ::: "memory")
++#else
++#define AAC_POOL_PAUSE() do { } while (0)
++#endif
++
++/* run generation << 40 | number of jobs << 20 | next job to take */
++#define POOL_GEN(v)  ((v) >> 40)
++#define POOL_NB(v)   ((unsigned)((v) >> 20) & 0xFFFFF)
++#define POOL_NEXT(v) ((unsigned)(v) & 0xFFFFF)
++#define POOL_NB_MAX  0xFFFFF
++
++typedef struct AACPoolArg {
++    struct AACPool *p;
++    int thread;
++} AACPoolArg;
++
++struct AACPool {
++    pthread_t thread[AAC_POOL_MAX];
++    AACPoolArg arg[AAC_POOL_MAX];
++    int nb_workers;
++    pthread_mutex_t mutex;
++    pthread_cond_t  work_cond, done_cond;
++    int sleepers, main_waiting;
++    atomic_int finished;
++    _Atomic uint64_t work;
++    atomic_uint done;
++    void (*fn)(void *priv, int job, int thread);
++    void *priv;
++};
++
++/* Take and run the jobs of the run in v until none is left. */
++static void pool_jobs(AACPool *p, uint64_t v, int thread)
++{
++    while (POOL_NEXT(v) < POOL_NB(v)) {
++        if (!atomic_compare_exchange_weak_explicit(&p->work, &v, v + 1,
++                                                   memory_order_acq_rel,
++                                                   memory_order_acquire))
++            continue;   /* v is the current value: retry from it */
++        p->fn(p->priv, POOL_NEXT(v), thread);
++        if (atomic_fetch_add_explicit(&p->done, 1, memory_order_acq_rel) + 1 == POOL_NB(v)) {
++            pthread_mutex_lock(&p->mutex);
++            if (p->main_waiting)
++                pthread_cond_signal(&p->done_cond);
++            pthread_mutex_unlock(&p->mutex);
++        }
++        v = atomic_load_explicit(&p->work, memory_order_acquire);
++    }
++}
++
++static void *attribute_align_arg pool_worker(void *arg)
++{
++    AACPoolArg *a = arg;
++    AACPool *p = a->p;
++    uint64_t seen = 0;
++
++    for (;;) {
++        uint64_t v = atomic_load_explicit(&p->work, memory_order_acquire);
++        if (POOL_GEN(v) == seen) {
++            int64_t t0 = av_gettime_relative();
++            for (int i = 1; POOL_GEN(v) == seen; i++) {
++                AAC_POOL_PAUSE();
++                if (!(i & 31) && av_gettime_relative() - t0 > AAC_POOL_SPIN_US)
++                    break;
++                v = atomic_load_explicit(&p->work, memory_order_acquire);
++            }
++            if (POOL_GEN(v) == seen) {
++                pthread_mutex_lock(&p->mutex);
++                p->sleepers++;
++                /* finished too: the generation can wrap around to seen */
++                while (POOL_GEN(v = atomic_load_explicit(&p->work, memory_order_acquire)) == seen &&
++                       !atomic_load_explicit(&p->finished, memory_order_acquire))
++                    pthread_cond_wait(&p->work_cond, &p->mutex);
++                p->sleepers--;
++                pthread_mutex_unlock(&p->mutex);
++            }
++        }
++        if (atomic_load_explicit(&p->finished, memory_order_acquire))
++            return NULL;
++        seen = POOL_GEN(v);
++        pool_jobs(p, v, a->thread);
++    }
++}
++
++static av_cold void aac_pool_free(AACPool **pp)
++{
++    AACPool *p = *pp;
++    if (!p)
++        return;
++    pthread_mutex_lock(&p->mutex);
++    atomic_store_explicit(&p->finished, 1, memory_order_release);
++    atomic_store_explicit(&p->work, (POOL_GEN(atomic_load(&p->work)) + 1) << 40,
++                          memory_order_release);
++    pthread_cond_broadcast(&p->work_cond);
++    pthread_mutex_unlock(&p->mutex);
++    for (int i = 0; i < p->nb_workers; i++)
++        pthread_join(p->thread[i], NULL);
++    pthread_cond_destroy(&p->work_cond);
++    pthread_cond_destroy(&p->done_cond);
++    pthread_mutex_destroy(&p->mutex);
++    av_freep(pp);
++}
++
++/* nb_threads counts the calling thread, which takes jobs too. */
++static av_cold int aac_pool_init(AACPool **pp, int nb_threads)
++{
++    AACPool *p;
++    nb_threads = FFMIN(nb_threads, AAC_POOL_MAX + 1);
++    if (nb_threads < 2 || !(p = av_mallocz(sizeof(*p))))
++        return AVERROR(ENOMEM);
++    if (pthread_mutex_init(&p->mutex, NULL)) {
++        av_free(p);
++        return AVERROR(ENOMEM);
++    }
++    if (pthread_cond_init(&p->work_cond, NULL)) {
++        pthread_mutex_destroy(&p->mutex);
++        av_free(p);
++        return AVERROR(ENOMEM);
++    }
++    if (pthread_cond_init(&p->done_cond, NULL)) {
++        pthread_cond_destroy(&p->work_cond);
++        pthread_mutex_destroy(&p->mutex);
++        av_free(p);
++        return AVERROR(ENOMEM);
++    }
++    atomic_init(&p->finished, 0);
++    atomic_init(&p->work, 0);
++    atomic_init(&p->done, 0);
++    *pp = p;
++    for (int i = 0; i < nb_threads - 1; i++) {
++        p->arg[i] = (AACPoolArg){ p, i + 1 };
++        if (pthread_create(&p->thread[i], NULL, pool_worker, &p->arg[i])) {
++            aac_pool_free(pp);
++            return AVERROR(ENOMEM);
++        }
++        p->nb_workers++;
++    }
++    return 0;
++}
++
++void ff_aac_pool_run(AACPool *p, void (*fn)(void *priv, int job, int thread),
++                     void *priv, int nb_jobs)
++{
++    uint64_t v;
++
++    /* a job number and the count of a run have 20 bits in p->work */
++    av_assert0(nb_jobs >= 0 && nb_jobs <= POOL_NB_MAX);
++    v = ((POOL_GEN(atomic_load_explicit(&p->work, memory_order_relaxed)) + 1) << 40) |
++        ((uint64_t)nb_jobs << 20);
++
++    p->fn   = fn;
++    p->priv = priv;
++    atomic_store_explicit(&p->done, 0, memory_order_relaxed);
++    atomic_store_explicit(&p->work, v, memory_order_release);
++    pthread_mutex_lock(&p->mutex);
++    if (p->sleepers)
++        pthread_cond_broadcast(&p->work_cond);
++    pthread_mutex_unlock(&p->mutex);
++
++    pool_jobs(p, v, 0);
++
++    if (atomic_load_explicit(&p->done, memory_order_acquire) != nb_jobs) {
++        int64_t t0 = av_gettime_relative();
++        for (int i = 1; atomic_load_explicit(&p->done, memory_order_acquire) != nb_jobs; i++) {
++            AAC_POOL_PAUSE();
++            if (!(i & 31) && av_gettime_relative() - t0 > AAC_POOL_SPIN_US) {
++                pthread_mutex_lock(&p->mutex);
++                p->main_waiting = 1;
++                while (atomic_load_explicit(&p->done, memory_order_acquire) != nb_jobs)
++                    pthread_cond_wait(&p->done_cond, &p->mutex);
++                p->main_waiting = 0;
++                pthread_mutex_unlock(&p->mutex);
++                break;
++            }
++        }
++    }
++}
++
++#else
++
++static av_cold void aac_pool_free(AACPool **pp) { }
++static av_cold int aac_pool_init(AACPool **pp, int nb_threads) { return AVERROR(ENOSYS); }
++void ff_aac_pool_run(AACPool *p, void (*fn)(void *priv, int job, int thread),
++                     void *priv, int nb_jobs)
++{
++    for (int i = 0; i < nb_jobs; i++)
++        fn(priv, i, 0);
++}
++
++#endif
++
+ void ff_quantize_band_cost_cache_init(struct AACEncContext *s)
+ {
+     ++s->quantize_band_cost_cache_generation;
+@@ -1769,7 +1976,7 @@
+     av_freep(&s->cpe);
+     av_freep(&s->fdsp);
+     av_freep(&s->nmr);
+-    avpriv_slicethread_free(&s->nmr_threads);
++    aac_pool_free(&s->nmr_pool);
+     ff_af_queue_close(&s->afq);
+     return 0;
+ }
+@@ -1810,8 +2017,8 @@
+              * processor). Their output does not depend on how many. */
+             int nt = avctx->thread_count > 0 ? avctx->thread_count : av_cpu_count();
+             nt = FFMIN(nt, 4);
+-            if (nt > 1 && avpriv_slicethread_create2(&s->nmr_threads, s, ff_aac_nmr_curve_worker, NULL, nt) < 0)
+-                s->nmr_threads = NULL; /* one thread then */
++            if (nt > 1 && aac_pool_init(&s->nmr_pool, nt) < 0)
++                s->nmr_pool = NULL; /* one thread then */
+         }
+         if (!s->nmr)
+             return AVERROR(ENOMEM);
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -161,8 +161,11 @@
+ extern const AACCoefficientsEncoder ff_aac_coders[];
+ 
+ void ff_aac_coder_init_tables(void);
+-/* ProtoFlix: the worker of AACEncContext.nmr_threads (aaccoder_nmr.h) */
+-int ff_aac_nmr_curve_worker(void *priv, int jobnr, int threadnr, int nb_jobs, int nb_threads);
++/* ProtoFlix: the threads of the band curves (aacenc.c): runs fn(priv, job,
++ * thread) for job in [0, nb_jobs), the calling thread included (thread 0) */
++typedef struct AACPool AACPool;
++void ff_aac_pool_run(AACPool *p, void (*fn)(void *priv, int job, int thread),
++                     void *priv, int nb_jobs);
+ 
+ typedef struct AACQuantizeBandCostCacheEntry {
+     float rd;
+@@ -326,7 +329,7 @@
+ 
+     uint16_t quantize_band_cost_cache_generation;
+     AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
+-    struct AVSliceThread *nmr_threads;            ///< ProtoFlix: band curves on several threads (NULL: one)
++    AACPool *nmr_pool;                            ///< ProtoFlix: band curves on several threads (NULL: one)
+     void *nmr_curve_work;                         ///< ProtoFlix: the curves those threads compute
+ 
+     AACEncDSPContext aacdsp;
+--- a/libavcodec/aaccoder_nmr.h
++++ b/libavcodec/aaccoder_nmr.h
+@@ -329,20 +329,19 @@
+     j->ncand = ncand;
+ }
+ 
+-int ff_aac_nmr_curve_worker(void *priv, int jobnr, int threadnr, int nb_jobs, int nb_threads)
++static void nmr_curve_worker(void *priv, int job, int thread)
+ {
+     AACEncContext *s = priv;
+-    nmr_curve_job(s, (NMRCurveJob *)s->nmr_curve_work + jobnr);
+-    return 0;
++    nmr_curve_job(s, (NMRCurveJob *)s->nmr_curve_work + job);
+ }
+ 
+ /* Each job reads its own band and writes its own rows:
+  * in any order, on any thread, the same curves. */
+ static void nmr_run_curves(AACEncContext *s, NMRCurveJob *jobs, int n)
+ {
+-    if (s->nmr_threads && n > 1) {
++    if (s->nmr_pool && n > 1) {
+         s->nmr_curve_work = jobs;
+-        avpriv_slicethread_execute2(s->nmr_threads, n, 0);
++        ff_aac_pool_run(s->nmr_pool, nmr_curve_worker, s, n);
+     } else {
+         for (int i = 0; i < n; i++)
+             nmr_curve_job(s, &jobs[i]);

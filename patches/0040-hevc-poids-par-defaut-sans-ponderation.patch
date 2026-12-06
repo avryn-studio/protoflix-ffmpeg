@@ -1,0 +1,68 @@
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -61,6 +61,25 @@
+ 
+ static const uint8_t hevc_pel_weight[65] = { [2] = 0, [4] = 1, [6] = 2, [8] = 3, [12] = 4, [16] = 5, [24] = 6, [32] = 7, [48] = 8, [64] = 9 };
+ 
++/*
++ * ProtoFlix: explicit weighted prediction with the default weight (1 << denom) and a
++ * zero offset gives exactly the unweighted samples: with k = 14 - bitdepth,
++ * (v * 2^d + 2^(d+k-1)) >> (d+k) == (v + 2^(k-1)) >> k for uni-prediction,
++ * and likewise with k + 1 and v0 + v1 for bi-prediction. Encoders such as
++ * x265 (weightp, on by default) set weighted_pred_flag in the PPS and then
++ * send the default weights for most slices: those blocks take the plain
++ * functions, which have wider SIMD and need no second pass.
++ */
++static av_always_inline int hevc_weighted_uni(int weight_flag, int denom, int w, int o)
++{
++    return weight_flag && (w != 1 << denom || o);
++}
++
++static av_always_inline int hevc_weighted_bi(int weight_flag, int denom, int w0, int w1, int o)
++{
++    return weight_flag && (w0 != 1 << denom || w1 != 1 << denom || o);
++}
++
+ /**
+  * NOTE: Each function hls_foo correspond to the function foo in the
+  * specification (HLS stands for High Level Syntax).
+@@ -1780,6 +1799,7 @@
+         srcstride = edge_emu_stride;
+     }
+ 
++    weight_flag = hevc_weighted_uni(weight_flag, s->sh.luma_log2_weight_denom, luma_weight, luma_offset);
+     if (!weight_flag)
+         s->hevcdsp.put_hevc_qpel_uni[idx][!!my][!!mx](dst, dststride, src, srcstride,
+                                                       block_h, mx, my, block_w);
+@@ -1868,6 +1888,11 @@
+ 
+     s->hevcdsp.put_hevc_qpel[idx][!!my0][!!mx0](lc->tmp, src0, src0stride,
+                                                 block_h, mx0, my0, block_w);
++    weight_flag = hevc_weighted_bi(weight_flag, s->sh.luma_log2_weight_denom,
++                                   s->sh.luma_weight_l0[current_mv->ref_idx[0]],
++                                   s->sh.luma_weight_l1[current_mv->ref_idx[1]],
++                                   s->sh.luma_offset_l0[current_mv->ref_idx[0]] +
++                                   s->sh.luma_offset_l1[current_mv->ref_idx[1]]);
+     if (!weight_flag)
+         s->hevcdsp.put_hevc_qpel_bi[idx][!!my1][!!mx1](dst, dststride, src1, src1stride, lc->tmp,
+                                                        block_h, mx1, my1, block_w);
+@@ -1943,6 +1968,7 @@
+         src0 = lc->edge_emu_buffer + buf_offset0;
+         srcstride = edge_emu_stride;
+     }
++    weight_flag = hevc_weighted_uni(weight_flag, s->sh.chroma_log2_weight_denom, chroma_weight, chroma_offset);
+     if (!weight_flag)
+         s->hevcdsp.put_hevc_epel_uni[idx][!!my][!!mx](dst0, dststride, src0, srcstride,
+                                                   block_h, _mx, _my, block_w);
+@@ -2046,6 +2072,11 @@
+ 
+     s->hevcdsp.put_hevc_epel[idx][!!my0][!!mx0](lc->tmp, src1, src1stride,
+                                                 block_h, _mx0, _my0, block_w);
++    weight_flag = hevc_weighted_bi(weight_flag, s->sh.chroma_log2_weight_denom,
++                                   s->sh.chroma_weight_l0[current_mv->ref_idx[0]][cidx],
++                                   s->sh.chroma_weight_l1[current_mv->ref_idx[1]][cidx],
++                                   s->sh.chroma_offset_l0[current_mv->ref_idx[0]][cidx] +
++                                   s->sh.chroma_offset_l1[current_mv->ref_idx[1]][cidx]);
+     if (!weight_flag)
+         s->hevcdsp.put_hevc_epel_bi[idx][!!my1][!!mx1](dst0, s->cur_frame->f->linesize[cidx+1],
+                                                        src2, src2stride, lc->tmp,

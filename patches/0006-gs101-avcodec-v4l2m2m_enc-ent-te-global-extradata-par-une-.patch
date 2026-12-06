@@ -1,0 +1,396 @@
+From 874cc22be016958c71d0813e29d290787641170f Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Wed, 7 Oct 2026 13:28:13 +0000
+Subject: [PATCH 4/6] =?UTF-8?q?avcodec/v4l2m2m=5Fenc:=20ent=C3=AAte=20glob?=
+ =?UTF-8?q?al=20(extradata)=20par=20une=20image=20d'essai?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Avec AV_CODEC_FLAG_GLOBAL_HEADER (Matroska, MP4, HLS…), les encodeurs
+h264_v4l2m2m et hevc_v4l2m2m ne fournissaient jamais d'extradata : un
+encodeur V4L2 « stateful » ne rend SPS/PPS (et VPS) que dans le flux. Le
+multiplexeur Matroska refusait alors l'entête (« Could not write
+header ») et ffmpeg restait bloqué.
+
+À l'ouverture, si l'entête global est demandé, une seconde instance du
+même nœud V4L2 est ouverte et réglée à l'identique (v4l2_prepare_encoder),
+encode une image noire puis est vidée (ENCODER_CMD STOP, 3 s au plus) et
+fermée ; les NAL de paramètres de son paquet deviennent avctx->extradata
+(Annex B, que les multiplexeurs convertissent en avcC/hvcC). C'est la
+méthode de l'encodeur MediaCodec (image factice), sans toucher au flux de
+l'instance principale.
+
+Le premier paquet réel est comparé à l'extradata ; en cas d'écart, ses
+ensembles de paramètres sont joints en AV_PKT_DATA_NEW_EXTRADATA avec un
+avertissement. Nouvelles fonctions internes :
+ff_v4l2_m2m_codec_init_device() (ouvrir un nœud donné, sans sonder les
+autres) et ff_v4l2_context_dequeue_packet_timeout().
+---
+ libavcodec/v4l2_context.c |   9 +-
+ libavcodec/v4l2_context.h |   6 +
+ libavcodec/v4l2_m2m.c     |  13 +++
+ libavcodec/v4l2_m2m.h     |   9 ++
+ libavcodec/v4l2_m2m_enc.c | 226 +++++++++++++++++++++++++++++++++++++-
+ 5 files changed, 259 insertions(+), 4 deletions(-)
+
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 0e24710a..00e2f491 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -644,7 +644,7 @@ int ff_v4l2_context_dequeue_frame(V4L2Context* ctx, AVFrame* frame, int timeout)
+     return ff_v4l2_buffer_buf_to_avframe(frame, avbuf);
+ }
+ 
+-int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
++int ff_v4l2_context_dequeue_packet_timeout(V4L2Context* ctx, AVPacket* pkt, int timeout)
+ {
+     V4L2Buffer *avbuf;
+ 
+@@ -653,7 +653,7 @@ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
+      *  1. encoded packet available
+      *  2. an input buffer ready to be dequeued
+      */
+-    avbuf = v4l2_dequeue_v4l2buf(ctx, -1);
++    avbuf = v4l2_dequeue_v4l2buf(ctx, timeout);
+     if (!avbuf) {
+         if (ctx->done)
+             return AVERROR_EOF;
+@@ -787,3 +787,8 @@ error:
+ 
+     return ret;
+ }
++
++int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt)
++{
++    return ff_v4l2_context_dequeue_packet_timeout(ctx, pkt, -1);
++}
+diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+index fdd5cf52..0b9cd5de 100644
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -150,6 +150,12 @@ int ff_v4l2_context_set_status(V4L2Context* ctx, uint32_t cmd);
+  */
+ int ff_v4l2_context_dequeue_packet(V4L2Context* ctx, AVPacket* pkt);
+ 
++/**
++ * Same as ff_v4l2_context_dequeue_packet(), waiting at most timeout ms
++ * (-1: no limit) for the driver.
++ */
++int ff_v4l2_context_dequeue_packet_timeout(V4L2Context* ctx, AVPacket* pkt, int timeout);
++
+ /**
+  * Dequeues a buffer from a V4L2Context to an AVFrame.
+  *
+diff --git a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
+index 07c75000..e4acbe6a 100644
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -325,6 +325,19 @@ av_cold int ff_v4l2_m2m_codec_init(V4L2m2mPriv *priv)
+     return v4l2_configure_contexts(s);
+ }
+ 
++av_cold int ff_v4l2_m2m_codec_init_device(V4L2m2mPriv *priv, const char *devname)
++{
++    V4L2m2mContext *s = priv->context;
++    int ret;
++
++    snprintf(s->devname, sizeof(s->devname), "%s", devname);
++    ret = v4l2_probe_driver(s);
++    if (ret)
++        return ret;
++
++    return v4l2_configure_contexts(s);
++}
++
+ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s)
+ {
+     *s = av_refstruct_alloc_ext(sizeof(**s), 0, NULL,
+diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
+index 4ba33dc3..f86ada8b 100644
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -66,6 +66,9 @@ typedef struct V4L2m2mContext {
+ 
+     /* reference back to V4L2m2mPriv */
+     void *priv;
++
++    /* encoder: extradata compared with the first packet */
++    int extradata_checked;
+ } V4L2m2mContext;
+ 
+ typedef struct V4L2m2mPriv {
+@@ -97,6 +100,12 @@ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s);
+  */
+ int ff_v4l2_m2m_codec_init(V4L2m2mPriv *priv);
+ 
++/**
++ * Same as ff_v4l2_m2m_codec_init(), on a given video node (no probing of
++ * the other nodes). Used to open a second instance of the same codec.
++ */
++int ff_v4l2_m2m_codec_init_device(V4L2m2mPriv *priv, const char *devname);
++
+ /**
+  * Releases all the codec resources if all AVBufferRefs have been returned to the
+  * ctx. Otherwise keep the driver open.
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index d60a3430..63b66f4f 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -26,9 +26,13 @@
+ #include <search.h>
+ #include "encode.h"
+ #include "libavcodec/avcodec.h"
++#include "libavutil/imgutils.h"
++#include "libavutil/intreadwrite.h"
++#include "libavutil/mem.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/opt.h"
++#include "libavutil/time.h"
+ #include "codec_internal.h"
+ #include "profiles.h"
+ #include "v4l2_context.h"
+@@ -271,6 +275,8 @@ static int v4l2_prepare_encoder(V4L2m2mContext *s)
+     return 0;
+ }
+ 
++static void v4l2_check_extradata(AVCodecContext *avctx, AVPacket *pkt);
++
+ static int v4l2_send_frame(AVCodecContext *avctx, const AVFrame *frame)
+ {
+     V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
+@@ -328,7 +334,212 @@ static int v4l2_receive_packet(AVCodecContext *avctx, AVPacket *avpkt)
+     }
+ 
+ dequeue:
+-    return ff_v4l2_context_dequeue_packet(capture, avpkt);
++    ret = ff_v4l2_context_dequeue_packet(capture, avpkt);
++    if (!ret && avpkt->size && avctx->extradata_size && !s->extradata_checked) {
++        s->extradata_checked = 1;
++        v4l2_check_extradata(avctx, avpkt);
++    }
++    return ret;
++}
++
++/**
++ * Entête global (AV_CODEC_FLAG_GLOBAL_HEADER : Matroska, MP4, HLS…).
++ *
++ * Un encodeur V4L2 « stateful » ne rend ses ensembles de paramètres
++ * (SPS/PPS, VPS en HEVC) que dans le flux, au plus tôt avec la première
++ * image ; or ffmpeg recopie avctx->extradata dans les paramètres du flux
++ * dès l'ouverture de l'encodeur, et Matroska écrit son CodecPrivate à
++ * l'entête. Sans extradata, l'écriture de l'entête échoue puis ffmpeg
++ * reste bloqué.
++ *
++ * Comme le fait l'encodeur MediaCodec avec une image factice, on ouvre une
++ * seconde instance du même nœud, réglée à l'identique (format, débit, GOP,
++ * profil, cadence), on lui fait encoder une image noire et on garde les
++ * unités NAL de paramètres du premier paquet. L'instance principale n'est
++ * pas touchée : son flux reste intact (le pilote MFC du Pixel 6 joint
++ * SPS/PPS à la première image et les répète devant chaque IDR). Le premier
++ * vrai paquet est comparé à l'extradata (v4l2_check_extradata).
++ */
++static int v4l2_is_param_set(enum AVCodecID id, uint8_t hdr)
++{
++    if (id == AV_CODEC_ID_H264) {
++        int t = hdr & 0x1f;
++        return t == 7 || t == 8 || t == 13;             /* SPS, PPS, SPS ext. */
++    }
++    if (id == AV_CODEC_ID_HEVC) {
++        int t = (hdr >> 1) & 0x3f;
++        return t >= 32 && t <= 34;                      /* VPS, SPS, PPS */
++    }
++    return 0;
++}
++
++/* Recopie dans dst (taille >= 2 * size) les NAL de paramètres d'un paquet
++ * Annex B, chacune précédée de 00 00 00 01 ; rend la taille écrite. */
++static int v4l2_extract_param_sets(enum AVCodecID id, const uint8_t *p,
++                                   int size, uint8_t *dst)
++{
++    const uint8_t *end = p + size;
++    int n = 0;
++
++    while (p + 3 <= end) {
++        const uint8_t *nal = NULL, *next;
++
++        for (; p + 3 <= end; p++) {
++            if (!p[0] && !p[1] && p[2] == 1) {
++                nal = p + 3;
++                break;
++            }
++        }
++        if (!nal || nal >= end)
++            break;
++
++        for (next = nal; next + 3 <= end; next++)
++            if (!next[0] && !next[1] && (next[2] == 1 || !next[2]))
++                break;
++        if (next + 3 > end)
++            next = end;
++        p = next;
++
++        while (next > nal && !next[-1])                 /* zéros de fin */
++            next--;
++        if (next > nal && v4l2_is_param_set(id, nal[0])) {
++            AV_WB32(dst + n, 1);
++            memcpy(dst + n + 4, nal, next - nal);
++            n += 4 + (next - nal);
++        }
++    }
++
++    return n;
++}
++
++static void v4l2_check_extradata(AVCodecContext *avctx, AVPacket *pkt)
++{
++    uint8_t *ps = av_malloc(2 * pkt->size + 16);
++    int n;
++
++    if (!ps)
++        return;
++    n = v4l2_extract_param_sets(avctx->codec_id, pkt->data, pkt->size, ps);
++    if (n && (n != avctx->extradata_size || memcmp(ps, avctx->extradata, n))) {
++        uint8_t *side;
++
++        av_log(avctx, AV_LOG_WARNING, "the stream parameter sets differ from "
++               "the probed extradata; sending them as new extradata\n");
++        side = av_packet_new_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, n);
++        if (side)
++            memcpy(side, ps, n);
++    } else if (n) {
++        av_log(avctx, AV_LOG_DEBUG, "extradata matches the stream\n");
++    }
++    av_free(ps);
++}
++
++static int v4l2_generate_extradata(AVCodecContext *avctx)
++{
++    V4L2m2mContext *s = ((V4L2m2mPriv *)avctx->priv_data)->context;
++    V4L2m2mPriv probe = {
++        .class               = ((V4L2m2mPriv *)avctx->priv_data)->class,
++        .num_output_buffers  = 2,
++        .num_capture_buffers = 4,
++    };
++    V4L2m2mContext *ps = NULL;
++    AVFrame *frame = NULL;
++    AVPacket *pkt = NULL;
++    int64_t deadline;
++    ptrdiff_t linesize[4];
++    int ret, i, got = 0;
++
++    if (avctx->codec_id != AV_CODEC_ID_H264 && avctx->codec_id != AV_CODEC_ID_HEVC)
++        return 0;
++
++    ret = ff_v4l2_m2m_create_context(&probe, &ps);
++    if (ret < 0)
++        return ret;
++    ps->avctx = avctx;
++    ps->output.height = ps->capture.height = avctx->height;
++    ps->output.width  = ps->capture.width  = avctx->width;
++    ps->output.av_codec_id  = AV_CODEC_ID_RAWVIDEO;
++    ps->output.av_pix_fmt   = avctx->pix_fmt;
++    ps->capture.av_codec_id = avctx->codec_id;
++    ps->capture.av_pix_fmt  = AV_PIX_FMT_NONE;
++
++    ret = ff_v4l2_m2m_codec_init_device(&probe, s->devname);
++    if (ret < 0)
++        goto end;
++    ret = v4l2_prepare_encoder(ps);
++    if (ret < 0)
++        goto end;
++
++    frame = av_frame_alloc();
++    pkt   = av_packet_alloc();
++    if (!frame || !pkt) {
++        ret = AVERROR(ENOMEM);
++        goto end;
++    }
++    frame->format = avctx->pix_fmt;
++    frame->width  = avctx->width;
++    frame->height = avctx->height;
++    ret = av_frame_get_buffer(frame, 0);
++    if (ret < 0)
++        goto end;
++    for (i = 0; i < 4; i++)
++        linesize[i] = frame->linesize[i];
++    av_image_fill_black(frame->data, linesize, frame->format, AVCOL_RANGE_MPEG,
++                        frame->width, frame->height);
++    frame->pts = 0;
++
++    ret = ff_v4l2_context_enqueue_frame(&ps->output, frame);
++    if (ret < 0)
++        goto end;
++    ret = ff_v4l2_context_set_status(&ps->output, VIDIOC_STREAMON);
++    if (!ret)
++        ret = ff_v4l2_context_set_status(&ps->capture, VIDIOC_STREAMON);
++    if (ret < 0)
++        goto end;
++    ff_v4l2_context_enqueue_frame(&ps->output, NULL);   /* ENCODER_CMD STOP */
++
++    /* vidange complète (au plus 3 s) : on laisse le pilote finir proprement */
++    deadline = av_gettime_relative() + 3000000;
++    while (av_gettime_relative() < deadline) {
++        ret = ff_v4l2_context_dequeue_packet_timeout(&ps->capture, pkt, 100);
++        if (ret == AVERROR(EAGAIN))
++            continue;
++        if (ret < 0)
++            break;
++        if (!got && pkt->size) {
++            uint8_t *ed = av_mallocz(2 * pkt->size + AV_INPUT_BUFFER_PADDING_SIZE);
++            int n;
++
++            if (!ed) {
++                ret = AVERROR(ENOMEM);
++                goto end;
++            }
++            n = v4l2_extract_param_sets(avctx->codec_id, pkt->data, pkt->size, ed);
++            if (n) {
++                av_freep(&avctx->extradata);
++                avctx->extradata      = ed;
++                avctx->extradata_size = n;
++                got = 1;
++            } else {
++                av_free(ed);
++            }
++        }
++        av_packet_unref(pkt);
++    }
++    ret = 0;
++
++    if (got)
++        av_log(avctx, AV_LOG_VERBOSE, "extradata: %d bytes of parameter sets "
++               "from a probe frame\n", avctx->extradata_size);
++    else
++        av_log(avctx, AV_LOG_WARNING, "could not get the parameter sets from a "
++               "probe frame: no global header\n");
++
++end:
++    av_frame_free(&frame);
++    av_packet_free(&pkt);
++    ff_v4l2_m2m_codec_end(&probe);
++    return ret;
+ }
+ 
+ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
+@@ -378,7 +589,18 @@ static av_cold int v4l2_encode_init(AVCodecContext *avctx)
+         return AVERROR(EINVAL);
+     }
+ 
+-    return v4l2_prepare_encoder(s);
++    ret = v4l2_prepare_encoder(s);
++    if (ret < 0)
++        return ret;
++
++    if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
++        ret = v4l2_generate_extradata(avctx);
++        if (ret < 0)
++            av_log(avctx, AV_LOG_WARNING, "global header probe failed: %s\n",
++                   av_err2str(ret));
++    }
++
++    return 0;
+ }
+ 
+ static av_cold int v4l2_encode_close(AVCodecContext *avctx)

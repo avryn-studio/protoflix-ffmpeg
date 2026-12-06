@@ -1,0 +1,22 @@
+diff --git a/libavcodec/nvdec.c b/libavcodec/nvdec.c
+index d928e3c..26779a7 100644
+--- a/libavcodec/nvdec.c
++++ b/libavcodec/nvdec.c
+@@ -1151,10 +1151,14 @@ int ff_nvdec_frame_params(AVCodecContext *avctx,
+         frames_ctx->height        = avctx->coded_height;
+     }
+     /*
+-     * We add two extra frames to the pool to account for deinterlacing filters
+-     * holding onto their frames.
++     * ProtoFlix (0092): the pool is the DPB, without the two frames FFmpeg adds
++     * for a deinterlacing filter that holds its input (yadif_cuda, bwdif_cuda):
++     * ProtoFlix deinterlaces on the processor, and each 4K P010 surface is
++     * 25 MB. A chain that needs them asks with -extra_hw_frames 2, added on top
++     * (decode.c). On a 4 GB RTX 3050, 50 MB less per conversion, and the sixth
++     * conversion fits where its encoder ran out of memory (engine/ffmpeg/README.md).
+      */
+-    frames_ctx->initial_pool_size = dpb_size + 2;
++    frames_ctx->initial_pool_size = dpb_size;
+ 
+     switch (sw_desc->comp[0].depth) {
+     case 8:

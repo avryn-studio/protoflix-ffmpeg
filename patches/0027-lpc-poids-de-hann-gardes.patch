@@ -1,0 +1,82 @@
+--- a/libavcodec/lpc.c
++++ b/libavcodec/lpc.c
+@@ -206,6 +206,32 @@
+     return order;
+ }
+ 
++/* ProtoFlix: the weights a - b*cos(2*pi*i/(len - 1)), i in [0, len/2], of
++ * one length, computed once instead of at every call: the same expression,
++ * the same doubles. NULL if they do not fit (the caller computes them). */
++static const double *hann_weights(LPCContext *s, int len, double a, double b)
++{
++    const int stride = s->blocksize / 2 + 1;
++    double *w;
++    int k;
++
++    if (len < 2 || len / 2 + 1 > stride)
++        return NULL;
++    for (k = 0; k < LPC_HANN_SLOTS; k++)
++        if (s->hann_len[k] == len)
++            return s->hann_buf + k * stride;
++    if (!s->hann_buf &&
++        !(s->hann_buf = av_malloc_array(LPC_HANN_SLOTS * stride, sizeof(*s->hann_buf))))
++        return NULL;
++    k = s->hann_next;
++    s->hann_next = (k + 1) % LPC_HANN_SLOTS;
++    w = s->hann_buf + k * stride;
++    for (int i = 0; i <= len / 2; i++)
++        w[i] = a - b*cos((2*M_PI*i)/(len - 1));
++    s->hann_len[k] = len;
++    return w;
++}
++
+ double ff_lpc_calc_ref_coefs_f(LPCContext *s, const float *samples, int len,
+                                int order, double *ref, int apply_window)
+ {
+@@ -217,8 +243,9 @@
+     /* Apply windowing. apply_window == 0 uses a rectangular (unity) window: a Hann
+      * taper zeros the edges, which over a very short region (e.g. a short-block TNS
+      * region of a few dozen lines) discards most of the data and wrecks the fit. */
++    const double *hann = apply_window ? hann_weights(s, len, a, b) : NULL;
+     for (i = 0; i <= len / 2; i++) {
+-        double weight = apply_window ? a - b*cos((2*M_PI*i)/(len - 1)) : 1.0;
++        double weight = hann ? hann[i] : apply_window ? a - b*cos((2*M_PI*i)/(len - 1)) : 1.0;
+         s->windowed_samples[i] = weight*samples[i];
+         s->windowed_samples[len-1-i] = weight*samples[len-1-i];
+     }
+@@ -345,6 +372,13 @@
+     s->blocksize = blocksize;
+     s->max_order = max_order;
+     s->lpc_type  = lpc_type;
++    /* ProtoFlix: the weights start empty, allocated at first use. Not freed
++     * here: like windowed_buffer, the context may come uninitialised (a
++     * stack LPCContext in checkasm's lpc test), and freeing its garbage
++     * crashed a full checkasm run (2026-11-30). ff_lpc_end() frees them. */
++    s->hann_buf  = NULL;
++    s->hann_next = 0;
++    memset(s->hann_len, 0, sizeof(s->hann_len));
+ 
+     s->windowed_buffer = av_mallocz((blocksize + 2 + FFALIGN(max_order, 4)) *
+                                     sizeof(*s->windowed_samples));
+@@ -367,4 +401,5 @@
+ av_cold void ff_lpc_end(LPCContext *s)
+ {
+     av_freep(&s->windowed_buffer);
++    av_freep(&s->hann_buf);
+ }
+--- a/libavcodec/lpc.h
++++ b/libavcodec/lpc.h
+@@ -83,6 +83,13 @@
+ 
+     // TODO: these should be allocated to reduce ABI compatibility issues
+     LLSModel lls_models[2];
++
++    /* ProtoFlix: the Hann weights of ff_lpc_calc_ref_coefs_f for the last
++     * few lengths, LPC_HANN_SLOTS rows of blocksize / 2 + 1 */
++#define LPC_HANN_SLOTS 4
++    double *hann_buf;
++    int hann_len[LPC_HANN_SLOTS];
++    int hann_next;
+ } LPCContext;
+ 
+ 

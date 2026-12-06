@@ -1,0 +1,536 @@
+--- a/libavfilter/vf_zscale.c
++++ b/libavfilter/vf_zscale.c
+@@ -34,6 +34,7 @@
+ #include "filters.h"
+ #include "formats.h"
+ #include "video.h"
++#include "libavutil/cpu.h"
+ #include "libavutil/eval.h"
+ #include "libavutil/internal.h"
+ #include "libavutil/intfloat.h"
+@@ -125,6 +126,11 @@
+     zimg_graph_builder_params params;
+     zimg_graph_builder_params params_tmp;
+     zimg_filter_graph *graph[MAX_THREADS];
++
++    int half;                       /* fast path for an exact halving */
++    int16_t half_vt[2][8], half_ht[2][8]; /* taps: luma, chroma */
++    void *half_row[MAX_THREADS];
++    size_t half_row_size;
+ } ZScaleContext;
+ 
+ typedef struct ThreadData {
+@@ -718,7 +724,8 @@
+      only if not created earlier or there is some change in frame parameters */
+     need_gb = compare_zimg_image_formats(&s->src_format, &s->src_format_tmp) ||
+         compare_zimg_image_formats(&s->dst_format, &s->dst_format_tmp) ||
+-        compare_zimg_graph_builder_params(&s->params, &s->params_tmp);
++        compare_zimg_graph_builder_params(&s->params, &s->params_tmp) ||
++        !s->graph[job_nr];
+ 
+     if (need_gb){
+         ret = graphs_build(td->in, td->out, td->desc, td->odesc, ctx, job_nr, n_jobs);
+@@ -754,6 +761,469 @@
+     return 0;
+ }
+ 
++
++/*
++ * Exactly half the width and half the height, 4:2:0 in 8 or 10 bits, with
++ * zimg's bicubic (b = 0, c = 1/2) and nothing else changed: 4K to 1080p, the
++ * commonest conversion of a media server. A fixed ratio gives every output
++ * sample the same eight taps, so both passes are multiply-adds of 16-bit pairs
++ * (pmaddwd), two output rows at a time in AVX2: a quarter to a third fewer
++ * cycles than zimg on a Ryzen 5 5600H, and closer to the exact picture in 10
++ * bits, where zimg rounds more (ProtoFlix, engine/ffmpeg/README.md, 2026-11-30).
++ *
++ * Rows first: the eight input rows of an output row, into one row of 16-bit
++ * values with 4 (10 bits) or 6 (8 bits) bits of fraction; then that row's
++ * columns. Taps in 14 bits, summing to 1 exactly. Outside the picture, the
++ * samples are mirrored, the edge sample repeated, as zimg does.
++ */
++#define HALF_TAPS  8
++#define HALF_PAD   32     /* int16 samples of margin on each side of a row */
++
++static double half_kernel(double x)
++{
++    /* Catmull-Rom: Mitchell-Netravali with b = 0, c = 1/2, zimg's bicubic. */
++    x = fabs(x);
++    if (x < 1)
++        return 1.5 * x * x * x - 2.5 * x * x + 1;
++    if (x < 2)
++        return -0.5 * x * x * x + 2.5 * x * x - 4 * x + 2;
++    return 0;
++}
++
++/* Eight taps for output sample k at input position 2k + phase, from 2k - 3. */
++static void half_taps(int16_t *t, double phase)
++{
++    double w[HALF_TAPS], sum = 0;
++    int q[HALF_TAPS], qs = 0, big = 0;
++    for (int i = 0; i < HALF_TAPS; i++) {
++        w[i] = half_kernel((i - 3 - phase) / 2);
++        sum += w[i];
++    }
++    for (int i = 0; i < HALF_TAPS; i++) {
++        q[i] = lrint(w[i] / sum * 16384);
++        qs += q[i];
++        if (q[i] > q[big])
++            big = i;
++    }
++    q[big] += 16384 - qs;
++    for (int i = 0; i < HALF_TAPS; i++)
++        t[i] = q[i];
++}
++
++static av_always_inline int half_mirror(int i, int n)
++{
++    while (i < 0 || i >= n)
++        i = i < 0 ? -i - 1 : 2 * n - 1 - i;
++    return i;
++}
++
++/* Where output sample k of a plane falls among its input samples, as 2k + phase:
++ * 1/2 for luma; for chroma, by its siting (zimg's chroma locations). */
++static double half_phase(int chroma, int vertical, int loc)
++{
++    double o;
++    if (!chroma)
++        return 0.5;
++    if (!vertical)
++        o = loc == ZIMG_CHROMA_LEFT || loc == ZIMG_CHROMA_TOP_LEFT || loc == ZIMG_CHROMA_BOTTOM_LEFT ? 0 : 0.5;
++    else
++        o = loc == ZIMG_CHROMA_TOP_LEFT || loc == ZIMG_CHROMA_TOP ? 0 :
++            loc == ZIMG_CHROMA_BOTTOM_LEFT || loc == ZIMG_CHROMA_BOTTOM ? 1 : 0.5;
++    /* A chroma sample k sits at luma position 2k + o; output chroma k at output
++     * luma 2k + o, which is input luma 4k + 2o + 1/2, input chroma 2k + (o + 1/2) / 2. */
++    return (o + 0.5) / 2;
++}
++
++typedef struct HalfRows {
++    const uint8_t *src[HALF_TAPS];
++    int16_t *tmp;      /* HALF_PAD samples of margin on each side */
++    uint8_t *dst;
++    int win, wout;
++    const int16_t *vt, *ht;
++} HalfRows;
++
++/* Rows: tmp[x] = sum of vt[k] * row k, at 2^frac. */
++static void half_rows_c(const HalfRows *r, int bytes, int frac)
++{
++    const int sh = 14 - frac, rnd = 1 << (sh - 1);
++    for (int x = 0; x < r->win; x++) {
++        int acc = rnd;
++        for (int k = 0; k < HALF_TAPS; k++)
++            acc += r->vt[k] * (bytes == 1 ? r->src[k][x] : AV_RN16(r->src[k] + 2 * x));
++        r->tmp[x] = av_clip_int16(acc >> sh);
++    }
++}
++
++/* Columns, from x0 on: dst[x] = sum of ht[k] * tmp[2x - 3 + k], back to the depth. */
++static void half_cols_c(const HalfRows *r, int bytes, int frac, int maxval, int x0)
++{
++    const int sh = 14 + frac, rnd = 1 << (sh - 1);
++    for (int x = x0; x < r->wout; x++) {
++        int acc = rnd;
++        for (int k = 0; k < HALF_TAPS; k++)
++            acc += r->ht[k] * r->tmp[2 * x - 3 + k];
++        acc = av_clip(acc >> sh, 0, maxval);
++        if (bytes == 1)
++            r->dst[x] = acc;
++        else
++            AV_WN16(r->dst + 2 * x, acc);
++    }
++}
++
++#if ARCH_X86 && defined(__GNUC__)
++#include <immintrin.h>
++
++static av_always_inline __m128i half_pair128(const int16_t *t, int k)
++{
++    return _mm_set1_epi32((int)((uint32_t)(uint16_t)t[2 * k + 1] << 16 | (uint16_t)t[2 * k]));
++}
++
++/* SSE2, any x86-64: eight columns of rows, four columns of output. The two
++ * rows new to this output row are fetched ahead: the six others were read for
++ * the rows above, and are in the cache. */
++static av_always_inline void half_rows_sse2_t(const HalfRows *r, const int bytes, const int frac)
++{
++    const int sh = 14 - frac;
++    const __m128i rnd = _mm_set1_epi32(1 << (sh - 1)), zero = _mm_setzero_si128();
++    const uint8_t *src[HALF_TAPS];
++    int16_t *tmp = r->tmp;
++    const int win = r->win;
++    __m128i p[4];
++    int x = 0;
++    memcpy(src, r->src, sizeof(src));
++    for (int k = 0; k < 4; k++)
++        p[k] = half_pair128(r->vt, k);
++    for (; x + 8 <= win; x += 8) {
++        __m128i lo = rnd, hi = rnd;
++        _mm_prefetch((const char *)(src[6] + (x + 256) * bytes), _MM_HINT_T0);
++        _mm_prefetch((const char *)(src[7] + (x + 256) * bytes), _MM_HINT_T0);
++        for (int k = 0; k < 4; k++) {
++            __m128i a, b;
++            if (bytes == 1) {
++                a = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(src[2 * k] + x)), zero);
++                b = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)(src[2 * k + 1] + x)), zero);
++            } else {
++                a = _mm_loadu_si128((const __m128i *)(src[2 * k] + 2 * x));
++                b = _mm_loadu_si128((const __m128i *)(src[2 * k + 1] + 2 * x));
++            }
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), p[k]));
++            hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), p[k]));
++        }
++        _mm_storeu_si128((__m128i *)(tmp + x),
++                         _mm_packs_epi32(_mm_srai_epi32(lo, sh), _mm_srai_epi32(hi, sh)));
++    }
++    if (x < win) {
++        HalfRows t = *r;
++        for (int k = 0; k < HALF_TAPS; k++)
++            t.src[k] += x * bytes;
++        t.tmp += x;
++        t.win -= x;
++        half_rows_c(&t, bytes, frac);
++    }
++}
++
++static void half_rows_sse2(const HalfRows *r, int bytes, int frac)
++{
++    if (bytes == 1)
++        half_rows_sse2_t(r, 1, frac);
++    else
++        half_rows_sse2_t(r, 2, frac);
++}
++
++static void half_cols_sse2(const HalfRows *r, int bytes, int frac, int maxval)
++{
++    const int sh = 14 + frac;
++    const __m128i rnd = _mm_set1_epi32(1 << (sh - 1)), vmax = _mm_set1_epi16(maxval);
++    __m128i p[4];
++    int x = 0;
++    for (int k = 0; k < 4; k++)
++        p[k] = half_pair128(r->ht, k);
++    for (; x + 8 <= r->wout; x += 8) {
++        __m128i lo = rnd, hi = rnd, o;
++        for (int k = 0; k < 4; k++) {
++            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(r->tmp + 2 * x - 3 + 2 * k)), p[k]));
++            hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_loadu_si128((const __m128i *)(r->tmp + 2 * x + 5 + 2 * k)), p[k]));
++        }
++        o = _mm_packs_epi32(_mm_srai_epi32(lo, sh), _mm_srai_epi32(hi, sh));
++        if (bytes == 1) {
++            _mm_storel_epi64((__m128i *)(r->dst + x), _mm_packus_epi16(o, o));
++        } else {
++            o = _mm_min_epi16(_mm_max_epi16(o, _mm_setzero_si128()), vmax);
++            _mm_storeu_si128((__m128i *)(r->dst + 2 * x), o);
++        }
++    }
++    half_cols_c(r, bytes, frac, maxval, x);
++}
++
++__attribute__((target("avx2")))
++static av_always_inline __m256i half_pair256(const int16_t *t, int k)
++{
++    return _mm256_set1_epi32((int)((uint32_t)(uint16_t)t[2 * k + 1] << 16 | (uint16_t)t[2 * k]));
++}
++
++/* AVX2: sixteen columns of rows, eight of output. The same sums, the same picture. */
++__attribute__((target("avx2")))
++static av_always_inline void half_rows_avx2_t(const HalfRows *r, const int bytes, const int frac)
++{
++    const int sh = 14 - frac;
++    const __m256i rnd = _mm256_set1_epi32(1 << (sh - 1));
++    const uint8_t *src[HALF_TAPS];
++    int16_t *tmp = r->tmp;
++    const int win = r->win;
++    __m256i p[4];
++    int x = 0;
++    memcpy(src, r->src, sizeof(src));
++    for (int k = 0; k < 4; k++)
++        p[k] = half_pair256(r->vt, k);
++    for (; x + 16 <= win; x += 16) {
++        __m256i lo = rnd, hi = rnd;
++        _mm_prefetch((const char *)(src[6] + (x + 256) * bytes), _MM_HINT_T0);
++        _mm_prefetch((const char *)(src[7] + (x + 256) * bytes), _MM_HINT_T0);
++        for (int k = 0; k < 4; k++) {
++            __m256i a, b;
++            if (bytes == 1) {
++                a = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(src[2 * k] + x)));
++                b = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(src[2 * k + 1] + x)));
++            } else {
++                a = _mm256_loadu_si256((const __m256i *)(src[2 * k] + 2 * x));
++                b = _mm256_loadu_si256((const __m256i *)(src[2 * k + 1] + 2 * x));
++            }
++            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), p[k]));
++            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), p[k]));
++        }
++        /* unpack and pack both work within 128-bit lanes: the order comes back. */
++        _mm256_storeu_si256((__m256i *)(tmp + x),
++                            _mm256_packs_epi32(_mm256_srai_epi32(lo, sh), _mm256_srai_epi32(hi, sh)));
++    }
++    if (x < win) {
++        HalfRows t = *r;
++        for (int k = 0; k < HALF_TAPS; k++)
++            t.src[k] += x * bytes;
++        t.tmp += x;
++        t.win -= x;
++        half_rows_sse2(&t, bytes, frac);
++    }
++}
++
++__attribute__((target("avx2")))
++static void half_rows_avx2(const HalfRows *r, int bytes, int frac)
++{
++    if (bytes == 1)
++        half_rows_avx2_t(r, 1, frac);
++    else
++        half_rows_avx2_t(r, 2, frac);
++}
++
++/* Two output rows at once, from ten input rows: their eight shared rows are
++ * read and paired once. A quarter fewer cycles than row by row (Ryzen 5 5600H):
++ * the rows came from the second-level cache each time. */
++__attribute__((target("avx2")))
++static av_always_inline void half_rows2_avx2_t(const uint8_t *const *src, int16_t *t0, int16_t *t1, int win,
++                                               const int16_t *vt, const int bytes, const int frac)
++{
++    const int sh = 14 - frac;
++    const __m256i rnd = _mm256_set1_epi32(1 << (sh - 1));
++    const uint8_t *s[10];
++    __m256i p[4];
++    int x = 0;
++    memcpy(s, src, sizeof(s));
++    for (int k = 0; k < 4; k++)
++        p[k] = half_pair256(vt, k);
++    for (; x + 16 <= win; x += 16) {
++        __m256i lo0 = rnd, hi0 = rnd, lo1 = rnd, hi1 = rnd;
++        for (int j = 0; j < 4; j++)
++            _mm_prefetch((const char *)(s[6 + j] + (x + 256) * bytes), _MM_HINT_T0);
++        for (int k = 0; k < 5; k++) {
++            __m256i a, b, l, h;
++            if (bytes == 1) {
++                a = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(s[2 * k] + x)));
++                b = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(s[2 * k + 1] + x)));
++            } else {
++                a = _mm256_loadu_si256((const __m256i *)(s[2 * k] + 2 * x));
++                b = _mm256_loadu_si256((const __m256i *)(s[2 * k + 1] + 2 * x));
++            }
++            l = _mm256_unpacklo_epi16(a, b);
++            h = _mm256_unpackhi_epi16(a, b);
++            if (k < 4) {
++                lo0 = _mm256_add_epi32(lo0, _mm256_madd_epi16(l, p[k]));
++                hi0 = _mm256_add_epi32(hi0, _mm256_madd_epi16(h, p[k]));
++            }
++            if (k > 0) {
++                lo1 = _mm256_add_epi32(lo1, _mm256_madd_epi16(l, p[k - 1]));
++                hi1 = _mm256_add_epi32(hi1, _mm256_madd_epi16(h, p[k - 1]));
++            }
++        }
++        _mm256_storeu_si256((__m256i *)(t0 + x),
++                            _mm256_packs_epi32(_mm256_srai_epi32(lo0, sh), _mm256_srai_epi32(hi0, sh)));
++        _mm256_storeu_si256((__m256i *)(t1 + x),
++                            _mm256_packs_epi32(_mm256_srai_epi32(lo1, sh), _mm256_srai_epi32(hi1, sh)));
++    }
++    if (x < win) {
++        HalfRows r = { .win = win - x, .vt = vt };
++        for (int j = 0; j < 2; j++) {
++            for (int k = 0; k < HALF_TAPS; k++)
++                r.src[k] = s[k + 2 * j] + x * bytes;
++            r.tmp = (j ? t1 : t0) + x;
++            half_rows_c(&r, bytes, frac);
++        }
++    }
++}
++
++__attribute__((target("avx2")))
++static void half_rows2_avx2(const uint8_t *const *src, int16_t *t0, int16_t *t1, int win,
++                            const int16_t *vt, int bytes, int frac)
++{
++    if (bytes == 1)
++        half_rows2_avx2_t(src, t0, t1, win, vt, 1, frac);
++    else
++        half_rows2_avx2_t(src, t0, t1, win, vt, 2, frac);
++}
++
++__attribute__((target("avx2")))
++static void half_cols_avx2(const HalfRows *r, int bytes, int frac, int maxval)
++{
++    const int sh = 14 + frac;
++    const __m256i rnd = _mm256_set1_epi32(1 << (sh - 1)), vmax = _mm256_set1_epi16(maxval);
++    __m256i p[4];
++    int x = 0;
++    for (int k = 0; k < 4; k++)
++        p[k] = half_pair256(r->ht, k);
++    for (; x + 16 <= r->wout; x += 16) {
++        /* Outputs x..x+7 in lo, x+8..x+15 in hi; then packed lane by lane:
++         * x..x+3, x+8..x+11 | x+4..x+7, x+12..x+15, put back in order. */
++        __m256i lo = rnd, hi = rnd, o;
++        for (int k = 0; k < 4; k++) {
++            lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(r->tmp + 2 * x - 3 + 2 * k)), p[k]));
++            hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(r->tmp + 2 * x + 13 + 2 * k)), p[k]));
++        }
++        o = _mm256_packs_epi32(_mm256_srai_epi32(lo, sh), _mm256_srai_epi32(hi, sh));
++        o = _mm256_permute4x64_epi64(o, 0xd8);
++        if (bytes == 1) {
++            __m128i b = _mm_packus_epi16(_mm256_castsi256_si128(o), _mm256_extracti128_si256(o, 1));
++            _mm_storeu_si128((__m128i *)(r->dst + x), b);
++        } else {
++            o = _mm256_min_epi16(_mm256_max_epi16(o, _mm256_setzero_si256()), vmax);
++            _mm256_storeu_si256((__m256i *)(r->dst + 2 * x), o);
++        }
++    }
++    if (x < r->wout) {
++        HalfRows t = *r;
++        t.tmp += 2 * x;
++        t.dst += x * bytes;
++        t.wout -= x;
++        half_cols_sse2(&t, bytes, frac, maxval);
++    }
++}
++#endif
++
++typedef struct HalfData {
++    AVFrame *in, *out;
++    int bytes, frac, maxval;
++} HalfData;
++
++static int half_slice(AVFilterContext *ctx, void *arg, int job, int n_jobs)
++{
++    ZScaleContext *s = ctx->priv;
++    const HalfData *d = arg;
++    const AVFrame *in = d->in;
++    AVFrame *out = d->out;
++    int16_t *tmp[2] = { (int16_t *)s->half_row[job] + HALF_PAD,
++                        (int16_t *)s->half_row[job] + 3 * HALF_PAD + in->width };
++#if ARCH_X86 && defined(__GNUC__)
++    const int avx2 = !!(av_get_cpu_flags() & AV_CPU_FLAG_AVX2);
++#endif
++
++    for (int p = 0; p < 3; p++) {
++        const int chroma = p > 0;
++        const int y0 = s->out_slice_start[job] >> chroma, y1 = s->out_slice_end[job] >> chroma;
++        const int win = AV_CEIL_RSHIFT(in->width, chroma), hin = AV_CEIL_RSHIFT(in->height, chroma);
++        HalfRows r = {
++            .win = win, .wout = AV_CEIL_RSHIFT(out->width, chroma),
++            .vt = s->half_vt[chroma], .ht = s->half_ht[chroma],
++        };
++        for (int y = y0; y < y1; y += 2) {
++            const int n = FFMIN(2, y1 - y);
++            const uint8_t *src[HALF_TAPS + 2];
++            for (int k = 0; k < HALF_TAPS + 2; k++)
++                src[k] = in->data[p] + half_mirror(2 * y - 3 + k, hin) * in->linesize[p];
++#if ARCH_X86 && defined(__GNUC__)
++            const int pair = n == 2 && avx2;
++            if (pair)
++                half_rows2_avx2(src, tmp[0], tmp[1], win, r.vt, d->bytes, d->frac);
++#endif
++            for (int j = 0; j < n; j++) {
++                int16_t *t = tmp[j];
++                r.tmp = t;
++                r.dst = out->data[p] + (y + j) * out->linesize[p];
++#if ARCH_X86 && defined(__GNUC__)
++                if (!pair) {
++                    memcpy(r.src, src + 2 * j, sizeof(r.src));
++                    if (avx2)
++                        half_rows_avx2(&r, d->bytes, d->frac);
++                    else
++                        half_rows_sse2(&r, d->bytes, d->frac);
++                }
++#else
++                memcpy(r.src, src + 2 * j, sizeof(r.src));
++                half_rows_c(&r, d->bytes, d->frac);
++#endif
++                /* The row's margins, mirrored for the columns' taps. */
++                for (int i = 1; i <= HALF_PAD; i++) {
++                    t[-i] = t[half_mirror(-i, win)];
++                    t[win - 1 + i] = t[half_mirror(win - 1 + i, win)];
++                }
++#if ARCH_X86 && defined(__GNUC__)
++                if (avx2)
++                    half_cols_avx2(&r, d->bytes, d->frac, d->maxval);
++                else
++                    half_cols_sse2(&r, d->bytes, d->frac, d->maxval);
++#else
++                half_cols_c(&r, d->bytes, d->frac, d->maxval, 0);
++#endif
++            }
++        }
++    }
++    return 0;
++}
++
++/* The half path applies: a plain halving, nothing else asked of zimg. On x86
++ * only, where it was measured; elsewhere zimg keeps its own vector code. */
++static int half_applies(const ZScaleContext *s, const AVFrame *in, const AVFrame *out,
++                        const AVPixFmtDescriptor *desc, const AVPixFmtDescriptor *odesc)
++{
++    const zimg_image_format *a = &s->src_format, *b = &s->dst_format;
++    if (!ARCH_X86 || !s->half || desc != odesc)
++        return 0;
++    if (in->format != AV_PIX_FMT_YUV420P && in->format != AV_PIX_FMT_YUV420P10)
++        return 0;
++    if (in->width != 2 * out->width || in->height != 2 * out->height || (out->width & 1) || (out->height & 1))
++        return 0;
++    if (a->matrix_coefficients != b->matrix_coefficients || a->transfer_characteristics != b->transfer_characteristics ||
++        a->color_primaries != b->color_primaries || a->pixel_range != b->pixel_range ||
++        a->chroma_location != b->chroma_location || a->depth != b->depth || a->pixel_type != b->pixel_type ||
++        a->field_parity != b->field_parity || b->field_parity != ZIMG_FIELD_PROGRESSIVE)
++        return 0;
++    return s->filter == ZIMG_RESIZE_BICUBIC && isnan(s->param_a) && isnan(s->param_b) &&
++           s->dither == ZIMG_DITHER_NONE;
++}
++
++static int half_prepare(ZScaleContext *s, const AVFrame *in)
++{
++    const size_t size = 2 * (in->width + 2 * HALF_PAD) * sizeof(int16_t);
++    for (int c = 0; c < 2; c++) {
++        half_taps(s->half_vt[c], half_phase(c, 1, s->src_format.chroma_location));
++        half_taps(s->half_ht[c], half_phase(c, 0, s->src_format.chroma_location));
++    }
++    if (s->half_row_size < size) {
++        for (int i = 0; i < MAX_THREADS; i++)
++            av_freep(&s->half_row[i]);
++        s->half_row_size = size;
++    }
++    for (int i = 0; i < s->nb_threads; i++)
++        if (!s->half_row[i] && !(s->half_row[i] = av_malloc(size)))
++            return AVERROR(ENOMEM);
++    return 0;
++}
+ static int filter_frame(AVFilterLink *link, AVFrame *in)
+ {
+     AVFilterContext *ctx = link->dst;
+@@ -853,6 +1323,16 @@
+         td.odesc = odesc;
+ 
+         memset(s->jobs_ret, 0, s->nb_threads * sizeof(*s->jobs_ret));
++        if (half_applies(s, in, out, desc, odesc)) {
++            HalfData hd = {
++                .in = in, .out = out,
++                .bytes  = desc->comp[0].depth > 8 ? 2 : 1,
++                .frac   = desc->comp[0].depth > 8 ? 4 : 6,
++                .maxval = (1 << desc->comp[0].depth) - 1,
++            };
++            if ((ret = half_prepare(s, in)) >= 0)
++                ret = ff_filter_execute(ctx, half_slice, &hd, s->jobs_ret, s->nb_threads);
++        } else
+         ret = ff_filter_execute(ctx, filter_slice, &td, s->jobs_ret, s->nb_threads);
+         for (int i = 0; ret >= 0 && i < s->nb_threads; i++)
+             if (s->jobs_ret[i] < 0)
+@@ -923,6 +1403,8 @@
+             s->graph[i] = NULL;
+         }
+     }
++    for (int i = 0; i < MAX_THREADS; i++)
++        av_freep(&s->half_row[i]);
+ }
+ 
+ static int process_command(AVFilterContext *ctx, const char *cmd, const char *args,
+@@ -1076,6 +1558,7 @@
+     { "param_a", "parameter A, which is parameter \"b\" for bicubic, "
+                  "and the number of filter taps for lanczos", OFFSET(param_a), AV_OPT_TYPE_DOUBLE, {.dbl = NAN}, -DBL_MAX, DBL_MAX, FLAGS },
+     { "param_b", "parameter B, which is parameter \"c\" for bicubic", OFFSET(param_b), AV_OPT_TYPE_DOUBLE, {.dbl = NAN}, -DBL_MAX, DBL_MAX, FLAGS },
++    { "half", "own code for an exact halving, bicubic, 4:2:0 (0: zimg's, for comparisons)", OFFSET(half), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
+     { NULL }
+ };
+ 

@@ -1,0 +1,235 @@
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -28,6 +28,8 @@
+  *              TODOs:
+  * add sane pulse detection
+  ***********************************/
++#include "libavutil/slicethread.h"
++#include "libavutil/cpu.h"
+ #include <float.h>
+ #include <math.h>
+ 
+@@ -1767,6 +1769,7 @@
+     av_freep(&s->cpe);
+     av_freep(&s->fdsp);
+     av_freep(&s->nmr);
++    avpriv_slicethread_free(&s->nmr_threads);
+     ff_af_queue_close(&s->afq);
+     return 0;
+ }
+@@ -1802,6 +1805,14 @@
+ 
+     if (s->options.coder == AAC_CODER_NMR) {
+         s->nmr = av_mallocz(sizeof(*s->nmr));
++        if (s->nmr) {
++            /* ProtoFlix: the band curves on up to 4 threads (0: one per
++             * processor). Their output does not depend on how many. */
++            int nt = avctx->thread_count > 0 ? avctx->thread_count : av_cpu_count();
++            nt = FFMIN(nt, 4);
++            if (nt > 1 && avpriv_slicethread_create2(&s->nmr_threads, s, ff_aac_nmr_curve_worker, NULL, nt) < 0)
++                s->nmr_threads = NULL; /* one thread then */
++        }
+         if (!s->nmr)
+             return AVERROR(ENOMEM);
+     }
+@@ -2053,14 +2064,14 @@
+     .p.type         = AVMEDIA_TYPE_AUDIO,
+     .p.id           = AV_CODEC_ID_AAC,
+     .p.capabilities = AV_CODEC_CAP_DR1 | AV_CODEC_CAP_DELAY |
+-                      AV_CODEC_CAP_SMALL_LAST_FRAME,
++                      AV_CODEC_CAP_SMALL_LAST_FRAME | AV_CODEC_CAP_OTHER_THREADS,
+     .priv_data_size = sizeof(AACEncContext),
+     .init           = aac_encode_init,
+     FF_CODEC_ENCODE_CB(aac_encode_frame),
+     .close          = aac_encode_end,
+     .defaults       = aac_encode_defaults,
+     CODEC_SAMPLERATES_ARRAY(ff_mpeg4audio_sample_rates),
+-    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP,
++    .caps_internal  = FF_CODEC_CAP_INIT_CLEANUP | FF_CODEC_CAP_AUTO_THREADS,
+     CODEC_SAMPLEFMTS(AV_SAMPLE_FMT_FLTP),
+     .p.priv_class   = &aacenc_class,
+ };
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -161,6 +161,8 @@
+ extern const AACCoefficientsEncoder ff_aac_coders[];
+ 
+ void ff_aac_coder_init_tables(void);
++/* ProtoFlix: the worker of AACEncContext.nmr_threads (aaccoder_nmr.h) */
++int ff_aac_nmr_curve_worker(void *priv, int jobnr, int threadnr, int nb_jobs, int nb_threads);
+ 
+ typedef struct AACQuantizeBandCostCacheEntry {
+     float rd;
+@@ -323,6 +325,8 @@
+ 
+     uint16_t quantize_band_cost_cache_generation;
+     AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
++    struct AVSliceThread *nmr_threads;            ///< ProtoFlix: band curves on several threads (NULL: one)
++    void *nmr_curve_work;                         ///< ProtoFlix: the curves those threads compute
+ 
+     AACEncDSPContext aacdsp;
+     AACNMRCurves *nmr;                            ///< NMR coder scratch (NULL unless coder == nmr)
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -35,6 +35,7 @@
+ #include <float.h>
+ 
+ #include "libavutil/mathematics.h"
++#include "libavutil/slicethread.h"
+ #include "mathops.h"
+ #include "avcodec.h"
+ #include "put_bits.h"
+@@ -100,6 +101,9 @@
+     const int dim = BT_PAIR ? 2 : 4;
+     int resbits = 0;
+     int off;
++    /* ProtoFlix: local, not s->qcoefs, so that band curves can run on
++     * several threads (aaccoder_nmr.h) */
++    LOCAL_ALIGNED_32(int, qcoefs, [96]);
+ 
+     if (BT_ZERO || BT_NOISE || BT_STEREO) {
+         for (int i = 0; i < size; i++)
+@@ -119,7 +123,7 @@
+         s->aacdsp.abs_pow34(s->scoefs, in, size);
+         scaled = s->scoefs;
+     }
+-    s->aacdsp.quant_bands(s->qcoefs, in, scaled, size, !BT_UNSIGNED, aac_cb_maxval[cb], Q34, ROUNDING);
++    s->aacdsp.quant_bands(qcoefs, in, scaled, size, !BT_UNSIGNED, aac_cb_maxval[cb], Q34, ROUNDING);
+     if (BT_UNSIGNED) {
+         off = 0;
+     } else {
+@@ -127,7 +131,7 @@
+     }
+     for (int i = 0; i < size; i += dim) {
+         const float *vec;
+-        int *quants = s->qcoefs + i;
++        int *quants = qcoefs + i;
+         int curidx = 0;
+         int curbits;
+         float quantized, rd = 0.0f;
+--- a/libavcodec/aaccoder_nmr.h
++++ b/libavcodec/aaccoder_nmr.h
+@@ -279,6 +279,50 @@
+     return ncand;
+ }
+ 
++/* ProtoFlix: one band curve to compute, into rows dst of nd and nb. */
++typedef struct NMRCurveJob {
++    int w, g, start, lo, step, maxn, dst, ncand;
++    float invthr, maxval, tnsg;
++} NMRCurveJob;
++
++typedef struct NMRCurveWork {
++    AACEncContext *s;
++    SingleChannelElement *sce;
++    float (*nd)[NMR_NCAND];
++    int (*nb)[NMR_NCAND];
++    NMRCurveJob *jobs;
++} NMRCurveWork;
++
++static void nmr_curve_job(NMRCurveWork *wk, int i)
++{
++    NMRCurveJob *j = &wk->jobs[i];
++    j->ncand = nmr_band_curve(wk->s, wk->sce, j->w, j->g, j->start, j->lo, j->step, j->maxn,
++                              j->invthr, j->maxval, wk->nd[j->dst], wk->nb[j->dst]);
++    if (j->tnsg > 1.0f)
++        for (int o = 0; o < j->ncand; o++)
++            wk->nd[j->dst][o] *= j->tnsg;
++}
++
++int ff_aac_nmr_curve_worker(void *priv, int jobnr, int threadnr, int nb_jobs, int nb_threads)
++{
++    AACEncContext *s = priv;
++    nmr_curve_job(s->nmr_curve_work, jobnr);
++    return 0;
++}
++
++/* Each job reads its own band and writes its own cache entries and rows:
++ * in any order, on any thread, the same curves. */
++static void nmr_run_curves(AACEncContext *s, NMRCurveWork *wk, int n)
++{
++    if (s->nmr_threads && n > 1) {
++        s->nmr_curve_work = wk;
++        avpriv_slicethread_execute2(s->nmr_threads, n, 0);
++    } else {
++        for (int i = 0; i < n; i++)
++            nmr_curve_job(wk, i);
++    }
++}
++
+ /* Zero a channel with nothing codeable; stale band_types would resurrect
+  * bands with chain-illegal scalefactors. */
+ static void nmr_bail_channel(SingleChannelElement *sce)
+@@ -510,17 +554,21 @@
+     /* PASS 1: coarse candidate curves per coded band
+      * (the lambda search runs on this cheap grid, PASS 2 refines the winner) */
+     {
++        NMRCurveJob jobs[128];
++        NMRCurveWork wk = { s, sce, nd, nb, jobs };
+         for (int w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
+             int start = w*128;
+             for (int g = 0; g < sce->ics.num_swb; g++) {
+                 if (!sce->zeroes[w*16+g] && t->maxvals[w*16+g] > 0 && nbnd < 128) {
+                     int lo = av_clip(t->minsf[w*16+g], 0, SCALE_MAX_POS);
+                     float invthr = 1.0f / FFMAX(t->thr[w*16+g], 1e-9f);
+-                    int ncand = nmr_band_curve(s, sce, w, g, start, lo, cstep, NMR_NCAND,
+-                                               invthr, t->maxvals[w*16+g], nd[nbnd], nb[nbnd]);
+-                    if (t->tnsg[w*16+g] > 1.0f)
+-                        for (int o = 0; o < ncand; o++)
+-                            nd[nbnd][o] *= t->tnsg[w*16+g];
++                    /* ProtoFlix: nmr_band_curve's own first test, alone */
++                    int ncand = find_min_book(t->maxvals[w*16+g], lo) > 0;
++                    if (ncand)
++                        jobs[nbnd] = (NMRCurveJob){ .w = w, .g = g, .start = start, .lo = lo,
++                                                    .step = cstep, .maxn = NMR_NCAND, .dst = nbnd,
++                                                    .invthr = invthr, .maxval = t->maxvals[w*16+g],
++                                                    .tnsg = t->tnsg[w*16+g] };
+                     if (ncand == 0) {
+                         /* nothing codeable: drop the group band incl. subwindow
+                          * flags (group flag is re-derived by ANDing) */
+@@ -532,13 +580,15 @@
+                         t->bg[nbnd] = g;
+                         t->bst[nbnd] = start;
+                         t->blo[nbnd] = lo;
+-                        t->bnc[nbnd] = ncand;
+                         nbnd++;
+                     }
+                 }
+                 start += sce->ics.swb_sizes[g];
+             }
+         }
++        nmr_run_curves(s, &wk, nbnd);
++        for (int b = 0; b < nbnd; b++)
++            t->bnc[b] = jobs[b].ncand;
+     }
+     t->nbnd = nbnd;
+     for (int b = 0; b < nbnd; b++) {
+@@ -951,18 +1001,21 @@
+             /* the pow34 spectrum and the quantize cache are per-channel state */
+             s->aacdsp.abs_pow34(s->scoefs, t->sce->coeffs, 1024);
+             ff_quantize_band_cost_cache_init(s);
++            NMRCurveJob jobs[128];
++            NMRCurveWork wk = { s, t->sce, ndk, nbk, jobs };
+             for (int b = 0; b < t->nbnd; b++) {
+                 int center = t->blo[b] + t->chosen[b]*cstep;
+                 int flo    = av_clip(center - win, av_clip(t->minsf[t->bidx[b]], 0, SCALE_MAX_POS), SCALE_MAX_POS);
+                 int maxn   = FFMIN(NMR_NCAND, 2*win/NMR_STEP + 1);
+                 float invthr = 1.0f / FFMAX(t->thr[t->bidx[b]], 1e-9f);
+-                int ncand  = nmr_band_curve(s, t->sce, t->bw[b], t->bg[b], t->bst[b], flo, NMR_STEP, maxn,
+-                                            invthr, t->maxvals[t->bidx[b]], ndk[b], nbk[b]);
+-                if (t->tnsg[t->bidx[b]] > 1.0f)
+-                    for (int o = 0; o < ncand; o++)
+-                        ndk[b][o] *= t->tnsg[t->bidx[b]];
+-                t->blo[b] = flo;
+-                t->bnc[b] = FFMAX(1, ncand);
++                jobs[b] = (NMRCurveJob){ .w = t->bw[b], .g = t->bg[b], .start = t->bst[b], .lo = flo,
++                                         .step = NMR_STEP, .maxn = maxn, .dst = b, .invthr = invthr,
++                                         .maxval = t->maxvals[t->bidx[b]], .tnsg = t->tnsg[t->bidx[b]] };
++            }
++            nmr_run_curves(s, &wk, t->nbnd);
++            for (int b = 0; b < t->nbnd; b++) {
++                t->blo[b] = jobs[b].lo;
++                t->bnc[b] = FFMAX(1, jobs[b].ncand);
+             }
+         }
+         /* fine pass: narrow corridor around the coarse solve */

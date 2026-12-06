@@ -1,0 +1,64 @@
+Banc de ProtoFlix
+=================
+
+Ce dossier mesure, sur ta machine, la vitesse du FFmpeg de ProtoFlix (un
+serveur multimédia maison) : décodage, filtre de tons HDR, son, et les
+conversions vidéo que le serveur choisirait ici, avec la carte graphique et
+sans.
+
+Il n'installe rien, ne demande pas les droits root, n'écrit que dans ce
+dossier et n'envoie rien sur le réseau. Les mesures vont dans un fichier
+resultats-<machine>-<date>.txt, à renvoyer.
+
+Les vidéos sont des mires générées (barres de couleur, bruit), sans aucun
+film dedans.
+
+
+Ce qu'il faut
+-------------
+
+- Linux 64 bits pour processeur x86 (Intel ou AMD), d'une distribution
+  récente : Debian 12 ou plus, Ubuntu 22.04 ou plus, Fedora 38 ou plus...
+- libva installée (presque toujours là sur un bureau) :
+    Debian / Ubuntu : sudo apt install libva2 libva-drm2
+    Fedora          : sudo dnf install libva
+    Arch            : sudo pacman -S libva
+- Pour mesurer la carte graphique (facultatif, mais c'est le plus utile sur
+  un Intel N100 et sur un Ryzen à carte Radeon intégrée) :
+    Intel (N100)    : intel-media-va-driver (Debian / Ubuntu),
+                      intel-media-driver (Fedora, Arch)
+    AMD (Radeon)    : mesa-va-drivers et mesa-vulkan-drivers (Debian / Ubuntu),
+                      mesa-va-drivers et mesa-vulkan-drivers (Fedora),
+                      libva-mesa-driver et vulkan-radeon (Arch)
+  et ton utilisateur dans le groupe « render » (souvent déjà le cas) :
+    groups | grep -q render || sudo usermod -aG render $USER   (puis se reconnecter)
+
+Sous Windows : voir WINDOWS.txt (WSL). Seul le processeur y est mesuré.
+
+
+Lancer
+------
+
+1. Brancher le secteur (portable), fermer ce qui travaille (jeux, compilations,
+   navigateur avec des vidéos...). Pendant le banc, ne rien faire de lourd.
+2. Dans ce dossier :
+       ./lancer.sh
+   Compter 30 à 60 minutes ; « ./lancer.sh rapide » en 5 minutes, sans les
+   conversions entières.
+3. Renvoyer le fichier resultats-*.txt.
+
+Le processeur montera à 100 % et les ventilateurs avec : c'est voulu.
+Ctrl+C arrête tout, sans rien laisser derrière.
+
+
+Ce qu'il y a dedans
+-------------------
+
+- ffmpeg/   le FFmpeg de ProtoFlix 9.1 pour Linux x86-64, avec ses
+            bibliothèques (sous GPL 3 : les sources, celles de FFmpeg 9.1 et
+            les modifications de ProtoFlix, sont fournies sur demande)
+- banc.test le programme qui demande au code du serveur quelle conversion il
+            choisirait sur cette machine, puis la chronomètre
+- clips/    quatre mires de 30 s : 4K HDR10 HEVC (son E-AC-3 5.1), 4K HLG
+            HEVC (AAC), 4K HEVC (AC-3 5.1), 1080p H.264 (DTS 5.1)
+- lancer.sh le script

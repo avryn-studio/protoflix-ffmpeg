@@ -1,0 +1,1057 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Sun, 11 Oct 2026 18:00:00 +0200
+Subject: [PATCH] avcodec/v4l2m2m, avfilter/vf_scale_g2d: images du MFC et du
+ G2D en dma-buf
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Les images passent du décodeur MFC au G2D, et du G2D à l'encodeur MFC,
+sans copie ni épinglage de pages (exynos_mfc avec VIDIOC_EXPBUF, Pixel
+Server, noyau/gs101/modules/video/mfc).
+
+Nouvelle donnée annexe AV_FRAME_DATA_PIXELSERVER_DMABUF (libavutil,
+AVPixelServerDmabuf : descripteur, taille, adresse de la projection) :
+les plans de l'image sont dans ce dma-buf. Le descripteur appartient au
+producteur, valable tant que le tampon de l'image vit ; le consommateur
+vérifie que data[] pointe dans la projection (une image recopiée garde
+la donnée annexe).
+
+Décodeurs v4l2m2m : chaque tampon CAPTURE (un plan mémoire) est exporté
+par VIDIOC_EXPBUF à sa première image, le descripteur gardé jusqu'à la
+libération des tampons, et la donnée annexe posée sur chaque image. Si
+le pilote refuse l'export (ENOTTY), plus d'essai.
+
+scale_g2d : la source vient de cette donnée annexe (input=expbuf/auto),
+sinon USERPTR, sinon copie. L'ancienne recherche du tampon par
+/proc/self/maps est retirée : vb2 remet à 0 le décalage des projections,
+elle aurait exporté toujours le même tampon. Sortie : donnée annexe sur
+l'image (dma-buf du tas « system »), hauteur du tampon arrondie à 32
+lignes (taille exigée par l'encodeur MFC), plus de DMA_BUF_IOCTL_SYNC
+sur la cible (le pilote du G2D projette et libère le dma-buf à chaque
+travail ; avec l'encodeur attaché, chaque appel coûtait un passage de
+maintenance des caches).
+
+Encodeurs v4l2m2m (option output_dmabuf, 1 par défaut) : si la première
+image porte un dma-buf qui convient tel quel (NV12 à un plan, pas et
+chrominance du pilote, taille >= sizeimage), la file OUTPUT passe en
+V4L2_MEMORY_DMABUF ; l'image est gardée jusqu'au DQBUF du tampon, le
+tampon V4L2 choisi de préférence parmi ceux qui avaient déjà ce dma-buf
+(vb2 garde sa projection). Une image sans dma-buf est alors copiée dans
+un dma-buf du tas « system » propre au tampon. Bilan en fin d'encodage.
+Pas de bascule si le pilote ne sait pas VIDIOC_EXPBUF (sondé sur la
+file CAPTURE) : un exynos_mfc plus ancien placerait la chrominance d'un
+NV12 importé à pas × ALIGN(h, 16) au lieu de pas × h.
+---
+ libavcodec/v4l2_buffers.c  |  53 +++++++
+ libavcodec/v4l2_buffers.h  |  20 +++
+ libavcodec/v4l2_context.c  | 263 ++++++++++++++++++++++++++++++++-
+ libavcodec/v4l2_context.h  |  13 ++
+ libavcodec/v4l2_m2m.c      |   1 +
+ libavcodec/v4l2_m2m.h      |   2 +
+ libavcodec/v4l2_m2m_enc.c  |   4 +-
+ libavfilter/vf_scale_g2d.c | 292 +++++++++++++------------------------
+ libavutil/frame.h          |  22 +++
+ libavutil/side_data.c      |   1 +
+ 10 files changed, 477 insertions(+), 194 deletions(-)
+
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index 1aad0952..1f0a13e8 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -35,6 +35,11 @@
+ #include "v4l2_buffers.h"
+ #include "v4l2_m2m.h"
+ 
++/* POSIX 2008, absent du mode POSIX 2001 où ffmpeg compile */
++#ifndef O_CLOEXEC
++#define O_CLOEXEC 02000000
++#endif
++
+ #ifndef USEC_PER_SEC
+ #define USEC_PER_SEC 1000000
+ #endif
+@@ -496,6 +501,23 @@ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out)
+     return v4l2_buffer_swframe_to_buf(frame, out);
+ }
+ 
++int ff_v4l2_buffer_avframe_to_dmabuf(const AVFrame *frame, V4L2Buffer *out,
++                                     int fd, uint32_t length, uint32_t bytesused)
++{
++    if (!V4L2_TYPE_IS_MULTIPLANAR(out->buf.type) || out->num_planes != 1)
++        return AVERROR(EINVAL);
++
++    v4l2_set_pts(out, frame->pts);
++    out->buf.memory = V4L2_MEMORY_DMABUF;
++    out->buf.length = 1;
++    out->buf.m.planes = out->planes;
++    out->planes[0].m.fd = fd;
++    out->planes[0].length = length;
++    out->planes[0].bytesused = FFMIN(bytesused, length);
++    out->planes[0].data_offset = 0;
++    return 0;
++}
++
+ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+ {
+     int ret;
+@@ -507,6 +529,37 @@ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+     if (ret)
+         return ret;
+ 
++    /* Pixel Server : tampon exporté en dma-buf (une fois, descripteur gardé
++     * jusqu'à la libération des tampons), signalé par une donnée annexe :
++     * le filtre scale_g2d le donne au G2D sans copie ni épinglage */
++    if (V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) && avbuf->num_planes == 1 &&
++        !avbuf->context->export_refuse) {
++        if (!avbuf->exporte) {
++            struct v4l2_exportbuffer x = {
++                .type = avbuf->buf.type, .index = avbuf->buf.index, .plane = 0,
++                .flags = O_RDONLY | O_CLOEXEC,
++            };
++            if (ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_EXPBUF, &x) < 0) {
++                av_log(logger(avbuf), AV_LOG_VERBOSE, "%s: VIDIOC_EXPBUF (%s), "
++                       "images sans dma-buf\n", avbuf->context->name, av_err2str(AVERROR(errno)));
++                avbuf->context->export_refuse = 1;
++            } else {
++                avbuf->export_fd = x.fd;
++                avbuf->exporte = 1;
++            }
++        }
++        if (avbuf->exporte) {
++            AVFrameSideData *sd = av_frame_new_side_data(frame, AV_FRAME_DATA_PIXELSERVER_DMABUF,
++                                                         sizeof(AVPixelServerDmabuf));
++            if (sd) {
++                AVPixelServerDmabuf *d = (AVPixelServerDmabuf *)sd->data;
++                d->fd   = avbuf->export_fd;
++                d->size = avbuf->plane_info[0].length;
++                d->base = avbuf->plane_info[0].mm_addr;
++            }
++        }
++    }
++
+     /* 2. get frame information */
+     if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
+         frame->flags |= AV_FRAME_FLAG_KEY;
+diff --git a/libavcodec/v4l2_buffers.h b/libavcodec/v4l2_buffers.h
+index e35b1613..b258b4c2 100644
+--- a/libavcodec/v4l2_buffers.h
++++ b/libavcodec/v4l2_buffers.h
+@@ -26,6 +26,7 @@
+ 
+ #include <stdatomic.h>
+ #include <stddef.h>
++#include <sys/types.h>
+ #include <linux/videodev2.h>
+ 
+ #include "libavutil/frame.h"
+@@ -66,6 +67,18 @@ typedef struct V4L2Buffer {
+     int flags;
+     enum V4L2Buffer_status status;
+ 
++    /* Pixel Server : file OUTPUT d'encodeur en V4L2_MEMORY_DMABUF */
++    AVFrame *tenue;         ///< image importée, gardée tant que le pilote lit son dma-buf
++    int      relais_fd;     ///< dma-buf du tas « system » pour les images copiées, ou -1
++    void    *relais_ptr;    ///< sa projection
++    size_t   relais_taille;
++    ino_t    relais_ino;
++    ino_t    dernier;       ///< dma-buf (inode) donné la dernière fois à cet indice
++
++    /* Pixel Server : tampon CAPTURE de décodeur exporté (VIDIOC_EXPBUF) */
++    int      exporte;       ///< export_fd valable
++    int      export_fd;
++
+ } V4L2Buffer;
+ 
+ /**
+@@ -111,6 +124,13 @@ int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out);
+  */
+ int ff_v4l2_buffer_avframe_to_buf(const AVFrame *frame, V4L2Buffer *out);
+ 
++/**
++ * Pixel Server : prépare un tampon OUTPUT en V4L2_MEMORY_DMABUF qui désigne
++ * le dma-buf de l'image (sans copie) : horodatage, descripteur, tailles.
++ */
++int ff_v4l2_buffer_avframe_to_dmabuf(const AVFrame *frame, V4L2Buffer *out,
++                                     int fd, uint32_t length, uint32_t bytesused);
++
+ /**
+  * Initializes a V4L2Buffer
+  *
+diff --git a/libavcodec/v4l2_context.c b/libavcodec/v4l2_context.c
+index 00e2f491..91f91917 100644
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -27,13 +27,22 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <sys/stat.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-heap.h>
+ #include "libavutil/mem.h"
++#include "libavutil/frame.h"
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
+ #include "v4l2_buffers.h"
+ #include "v4l2_fmt.h"
+ #include "v4l2_m2m.h"
+ 
++/* POSIX 2008, absent du mode POSIX 2001 où ffmpeg compile */
++#ifndef O_CLOEXEC
++#define O_CLOEXEC 02000000
++#endif
++
+ struct v4l2_format_update {
+     uint32_t v4l2_fmt;
+     int update_v4l2;
+@@ -377,7 +386,7 @@ start:
+ 
+ dequeue:
+         memset(&buf, 0, sizeof(buf));
+-        buf.memory = V4L2_MEMORY_MMAP;
++        buf.memory = ctx->dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
+         buf.type = ctx->type;
+         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+             memset(planes, 0, sizeof(planes));
+@@ -411,6 +420,9 @@ dequeue:
+ 
+         avbuf = &ctx->buffers[buf.index];
+         avbuf->status = V4L2BUF_AVAILABLE;
++        /* Pixel Server : dma-buf importé rendu par le pilote */
++        if (avbuf->tenue)
++            av_frame_unref(avbuf->tenue);
+         avbuf->buf = buf;
+         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+             memcpy(avbuf->planes, planes, sizeof(planes));
+@@ -444,15 +456,37 @@ static V4L2Buffer* v4l2_getfree_v4l2buf(V4L2Context *ctx)
+ static int v4l2_release_buffers(V4L2Context* ctx)
+ {
+     struct v4l2_requestbuffers req = {
+-        .memory = V4L2_MEMORY_MMAP,
++        .memory = ctx->dmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP,
+         .type = ctx->type,
+         .count = 0, /* 0 -> unmaps buffers from the driver */
+     };
+-    int i, j;
++    int i, j, ret;
++
++    if (ctx->dmabuf) {
++        /* Pixel Server : le pilote lâche les dma-buf, puis on rend les
++         * images gardées et les relais */
++        ret = ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
++        for (i = 0; i < ctx->num_buffers; i++) {
++            V4L2Buffer *b = &ctx->buffers[i];
++
++            av_frame_free(&b->tenue);
++            if (b->relais_fd >= 0) {
++                munmap(b->relais_ptr, b->relais_taille);
++                close(b->relais_fd);
++                b->relais_fd = -1;
++            }
++        }
++        return ret;
++    }
+ 
+     for (i = 0; i < ctx->num_buffers; i++) {
+         V4L2Buffer *buffer = &ctx->buffers[i];
+ 
++        /* Pixel Server : dma-buf exporté (décodeur) */
++        if (buffer->exporte) {
++            close(buffer->export_fd);
++            buffer->exporte = 0;
++        }
+         for (j = 0; j < buffer->num_planes; j++) {
+             struct V4L2Plane_info *p = &buffer->plane_info[j];
+             if (p->mm_addr && p->length)
+@@ -574,6 +608,199 @@ int ff_v4l2_context_set_status(V4L2Context* ctx, uint32_t cmd)
+     return 0;
+ }
+ 
++/******************************************************************************
++ *
++ * Pixel Server : entrée d'encodeur en dma-buf (V4L2_MEMORY_DMABUF)
++ *
++ * Une image dont les plans sont dans un dma-buf projeté (donnée annexe
++ * AV_FRAME_DATA_PIXELSERVER_DMABUF, posée par le filtre scale_g2d) passe au
++ * pilote sans copie : le tampon V4L2 désigne ce dma-buf, et l'image est
++ * gardée (référence) jusqu'à ce que le pilote rende le tampon. La file passe
++ * en DMABUF à la première image si elle en porte un ; les images suivantes
++ * qui n'en portent pas (repli logiciel du filtre…) sont copiées dans un
++ * dma-buf du tas « system » propre à chaque tampon V4L2 (« relais »).
++ *
++ ******************************************************************************/
++
++/* Descripteur du dma-buf de l'image s'il convient tel quel au pilote, ou -1. */
++static int v4l2_dmabuf_image(V4L2Context *ctx, const AVFrame *f, uint64_t *taille)
++{
++    const AVFrameSideData *sd = av_frame_get_side_data(f, AV_FRAME_DATA_PIXELSERVER_DMABUF);
++    const struct v4l2_pix_format_mplane *pm = &ctx->format.fmt.pix_mp;
++    const AVPixelServerDmabuf *d;
++    uint32_t pas, h;
++
++    if (!sd || sd->size < sizeof(*d) || !V4L2_TYPE_IS_MULTIPLANAR(ctx->type))
++        return -1;
++    d = (const AVPixelServerDmabuf *)sd->data;
++    pas = pm->plane_fmt[0].bytesperline;
++    h = pm->height;
++    /* NV12 à un plan mémoire : luminance au début, chrominance à pas × h,
++     * au pas du pilote, dans un dma-buf assez grand pour ce que le pilote
++     * lit (sizeimage) ; image non recopiée depuis (data[0] == base) */
++    if (pm->pixelformat != V4L2_PIX_FMT_NV12 || pm->num_planes != 1 ||
++        f->format != AV_PIX_FMT_NV12 || d->fd < 0 || !f->buf[0] ||
++        f->buf[0]->data != d->base || f->data[0] != d->base ||
++        f->linesize[0] != pas || f->linesize[1] != pas ||
++        f->data[1] != d->base + (size_t)pas * h ||
++        f->width != pm->width || f->height != h ||
++        d->size < pm->plane_fmt[0].sizeimage || d->size > UINT32_MAX)
++        return -1;
++    *taille = d->size;
++    return d->fd;
++}
++
++/* REQBUFS en DMABUF à la place des tampons MMAP (avant STREAMON). */
++static int v4l2_passer_en_dmabuf(V4L2Context *ctx)
++{
++    V4L2m2mContext *s = ctx_to_m2mctx(ctx);
++    struct v4l2_requestbuffers req = {
++        .count = ctx->num_buffers, .type = ctx->type, .memory = V4L2_MEMORY_DMABUF,
++    };
++    struct v4l2_exportbuffer x = {
++        .type = s->capture.type, .index = 0, .plane = 0, .flags = O_RDONLY | O_CLOEXEC,
++    };
++    int tas, ret, i;
++
++    /* Le pilote doit placer la chrominance d'un fourcc standard importé en
++     * DMABUF comme en MMAP : exynos_mfc l'a appris avec VIDIOC_EXPBUF (même
++     * version du module). Un pilote sans export reste en MMAP (copie). */
++    if (ioctl(s->fd, VIDIOC_EXPBUF, &x) < 0)
++        return AVERROR(ENOSYS);
++    close(x.fd);
++
++    tas = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
++    if (tas < 0)
++        return AVERROR(errno);
++
++    ret = v4l2_release_buffers(ctx);
++    av_freep(&ctx->buffers);
++    if (ret < 0 || ioctl(s->fd, VIDIOC_REQBUFS, &req) < 0 || !req.count) {
++        ret = AVERROR(errno ? errno : EINVAL);
++        close(tas);
++        /* retour aux tampons MMAP */
++        if (ff_v4l2_context_init(ctx) < 0)
++            ctx->done = 1;
++        return ret;
++    }
++
++    ctx->num_buffers = req.count;
++    ctx->buffers = av_calloc(ctx->num_buffers, sizeof(V4L2Buffer));
++    if (!ctx->buffers) {
++        close(tas);
++        return AVERROR(ENOMEM);
++    }
++    for (i = 0; i < ctx->num_buffers; i++) {
++        V4L2Buffer *b = &ctx->buffers[i];
++
++        b->context = ctx;
++        b->buf.memory = V4L2_MEMORY_DMABUF;
++        b->buf.type = ctx->type;
++        b->buf.index = i;
++        b->buf.length = 1;
++        b->buf.m.planes = b->planes;
++        b->num_planes = 1;
++        b->plane_info[0].bytesperline = ctx->format.fmt.pix_mp.plane_fmt[0].bytesperline;
++        b->relais_fd = -1;
++        b->status = V4L2BUF_AVAILABLE;
++    }
++    ctx->tas = tas;
++    ctx->dmabuf = 1;
++    return 0;
++}
++
++/* Dma-buf « relais » du tampon V4L2 (images à copier), alloué au besoin. */
++static int v4l2_relais(V4L2Context *ctx, V4L2Buffer *b)
++{
++    struct dma_heap_allocation_data a = {
++        .len = FFALIGN(ctx->format.fmt.pix_mp.plane_fmt[0].sizeimage, 4096),
++        .fd_flags = O_RDWR | O_CLOEXEC,
++    };
++    struct stat st;
++
++    if (b->relais_fd >= 0)
++        return 0;
++    if (ioctl(ctx->tas, DMA_HEAP_IOCTL_ALLOC, &a) < 0)
++        return AVERROR(errno);
++    b->relais_ptr = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, a.fd, 0);
++    if (b->relais_ptr == MAP_FAILED) {
++        close(a.fd);
++        return AVERROR(ENOMEM);
++    }
++    b->relais_fd = a.fd;
++    b->relais_taille = a.len;
++    b->relais_ino = fstat(a.fd, &st) == 0 ? st.st_ino : 0;
++    return 0;
++}
++
++static int v4l2_enqueue_frame_dmabuf(V4L2Context *ctx, const AVFrame *frame)
++{
++    struct v4l2_pix_format_mplane *pm = &ctx->format.fmt.pix_mp;
++    struct dma_buf_sync sy = { 0 };
++    V4L2Buffer *avbuf = NULL;
++    uint64_t taille = 0;
++    int fd = v4l2_dmabuf_image(ctx, frame, &taille);
++    ino_t ino = 0;
++    struct stat st;
++    int i, ret;
++
++    /* reprendre les tampons rendus par le pilote */
++    while (v4l2_dequeue_v4l2buf(ctx, 0))
++        ;
++    if (fd >= 0 && fstat(fd, &st) == 0)
++        ino = st.st_ino;
++    /* de préférence le tampon qui avait déjà ce dma-buf (ou son relais) :
++     * vb2 garde alors sa projection dans l'IOMMU du codec */
++    for (i = 0; i < ctx->num_buffers; i++) {
++        V4L2Buffer *b = &ctx->buffers[i];
++
++        if (b->status != V4L2BUF_AVAILABLE)
++            continue;
++        if (!avbuf)
++            avbuf = b;
++        if (fd >= 0 ? (ino && b->dernier == ino)
++                    : (b->relais_fd >= 0 && b->dernier == b->relais_ino)) {
++            avbuf = b;
++            break;
++        }
++    }
++    if (!avbuf)
++        return AVERROR(EAGAIN);
++
++    if (fd >= 0) {
++        if (!avbuf->tenue && !(avbuf->tenue = av_frame_alloc()))
++            return AVERROR(ENOMEM);
++        ret = av_frame_ref(avbuf->tenue, frame);
++        if (ret < 0)
++            return ret;
++        ret = ff_v4l2_buffer_avframe_to_dmabuf(frame, avbuf, fd, taille,
++                                               pm->plane_fmt[0].bytesperline * pm->height * 3 / 2);
++        avbuf->dernier = ino;
++        ctx->nb_direct++;
++    } else {
++        ret = v4l2_relais(ctx, avbuf);
++        if (ret < 0)
++            return ret;
++        avbuf->plane_info[0].mm_addr = avbuf->relais_ptr;
++        avbuf->plane_info[0].length = avbuf->relais_taille;
++        sy.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE;
++        ioctl(avbuf->relais_fd, DMA_BUF_IOCTL_SYNC, &sy);
++        ret = ff_v4l2_buffer_avframe_to_buf(frame, avbuf);
++        sy.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE;
++        ioctl(avbuf->relais_fd, DMA_BUF_IOCTL_SYNC, &sy);
++        avbuf->buf.memory = V4L2_MEMORY_DMABUF;
++        avbuf->planes[0].m.fd = avbuf->relais_fd;
++        avbuf->planes[0].data_offset = 0;
++        avbuf->dernier = avbuf->relais_ino;
++        ctx->nb_copie++;
++    }
++    if (!ret)
++        ret = ff_v4l2_buffer_enqueue(avbuf);
++    if (ret < 0 && avbuf->tenue)
++        av_frame_unref(avbuf->tenue);
++    return ret;
++}
++
+ int ff_v4l2_context_enqueue_frame(V4L2Context* ctx, const AVFrame* frame)
+ {
+     V4L2m2mContext *s = ctx_to_m2mctx(ctx);
+@@ -588,6 +815,28 @@ int ff_v4l2_context_enqueue_frame(V4L2Context* ctx, const AVFrame* frame)
+         return 0;
+     }
+ 
++    /* Pixel Server : à la première image, passer en DMABUF si elle porte un dma-buf */
++    if (!ctx->dmabuf_decide && V4L2_TYPE_IS_OUTPUT(ctx->type)) {
++        uint64_t taille;
++
++        ctx->dmabuf_decide = 1;
++        if (ctx->dmabuf_permis && !ctx->streamon && v4l2_dmabuf_image(ctx, frame, &taille) >= 0) {
++            ret = v4l2_passer_en_dmabuf(ctx);
++            if (ret < 0) {
++                av_log(logger(ctx), ret == AVERROR(ENOSYS) ? AV_LOG_VERBOSE : AV_LOG_WARNING,
++                       "%s : import dma-buf impossible (%s), images copiées\n", ctx->name,
++                       ret == AVERROR(ENOSYS) ? "pilote sans VIDIOC_EXPBUF" : av_err2str(ret));
++                if (!ctx->buffers)
++                    return ret;
++            } else {
++                av_log(logger(ctx), AV_LOG_VERBOSE, "%s : images importées sans copie "
++                       "(dma-buf, %d tampons)\n", ctx->name, ctx->num_buffers);
++            }
++        }
++    }
++    if (ctx->dmabuf)
++        return v4l2_enqueue_frame_dmabuf(ctx, frame);
++
+     avbuf = v4l2_getfree_v4l2buf(ctx);
+     if (!avbuf)
+         return AVERROR(EAGAIN);
+@@ -727,6 +976,14 @@ void ff_v4l2_context_release(V4L2Context* ctx)
+         av_log(logger(ctx), AV_LOG_WARNING, "V4L2 failed to unmap the %s buffers\n", ctx->name);
+ 
+     av_freep(&ctx->buffers);
++
++    if (ctx->dmabuf) {
++        av_log(logger(ctx), AV_LOG_INFO, "%s : %"PRId64" images importées sans copie "
++               "(dma-buf), %"PRId64" copiées\n", ctx->name, ctx->nb_direct, ctx->nb_copie);
++        close(ctx->tas);
++        ctx->tas = -1;
++        ctx->dmabuf = 0;
++    }
+ }
+ 
+ int ff_v4l2_context_init(V4L2Context* ctx)
+diff --git a/libavcodec/v4l2_context.h b/libavcodec/v4l2_context.h
+index 0b9cd5de..7be3a5b5 100644
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -93,6 +93,19 @@ typedef struct V4L2Context {
+      */
+     int done;
+ 
++    /**
++     * Pixel Server : entrée d'encodeur importée en dma-buf (V4L2_MEMORY_DMABUF)
++     * quand la première image en porte un (AV_FRAME_DATA_PIXELSERVER_DMABUF) ;
++     * les images sans dma-buf sont alors copiées dans des dma-buf du tas
++     * « system ».
++     */
++    int dmabuf_permis;      ///< option output_dmabuf
++    int dmabuf_decide;      ///< choix fait à la première image
++    int dmabuf;             ///< file en V4L2_MEMORY_DMABUF
++    int tas;                ///< /dev/dma_heap/system (si dmabuf)
++    int64_t nb_direct, nb_copie;
++    int export_refuse;      ///< décodeur : VIDIOC_EXPBUF refusé, ne plus essayer
++
+ } V4L2Context;
+ 
+ /**
+diff --git a/libavcodec/v4l2_m2m.c b/libavcodec/v4l2_m2m.c
+index e4acbe6a..c51880f6 100644
+--- a/libavcodec/v4l2_m2m.c
++++ b/libavcodec/v4l2_m2m.c
+@@ -352,6 +352,7 @@ int ff_v4l2_m2m_create_context(V4L2m2mPriv *priv, V4L2m2mContext **s)
+     /* populate it */
+     priv->context->capture.num_buffers = priv->num_capture_buffers;
+     priv->context->output.num_buffers  = priv->num_output_buffers;
++    priv->context->output.dmabuf_permis = priv->output_dmabuf;
+     priv->context->self_ref = priv->context;
+     priv->context->fd = -1;
+ 
+diff --git a/libavcodec/v4l2_m2m.h b/libavcodec/v4l2_m2m.h
+index c028bd61..6dda394f 100644
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -86,6 +86,8 @@ typedef struct V4L2m2mPriv {
+ 
+     int num_output_buffers;
+     int num_capture_buffers;
++
++    int output_dmabuf;         ///< Pixel Server : entrée d'encodeur importée en dma-buf
+ } V4L2m2mPriv;
+ 
+ /**
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index 3dbdd04f..e61751ca 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -640,7 +640,9 @@ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
+ #define V4L_M2M_CAPTURE_OPTS \
+     V4L_M2M_DEFAULT_OPTS,\
+     { "num_capture_buffers", "Number of buffers in the capture context", \
+-        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 8 }, 4, INT_MAX, FLAGS }
++        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 8 }, 4, INT_MAX, FLAGS },\
++    { "output_dmabuf", "import frames carrying a dma-buf (scale_g2d) without copy", \
++        OFFSET(output_dmabuf), AV_OPT_TYPE_BOOL, {.i64 = 1 }, 0, 1, FLAGS }
+ 
+ static const AVOption mpeg4_options[] = {
+     V4L_M2M_CAPTURE_OPTS,
+diff --git a/libavfilter/vf_scale_g2d.c b/libavfilter/vf_scale_g2d.c
+index 86b4edfc..bebb4acd 100755
+--- a/libavfilter/vf_scale_g2d.c
++++ b/libavfilter/vf_scale_g2d.c
+@@ -33,17 +33,19 @@
+  * voulue (filtre polyphasé 8 × 4 prises) et la convertit en NV12 ou P010.
+  *
+  * Tampons, du plus économe au plus coûteux (option « input ») :
+- *  - expbuf : l'image vient d'un décodeur V4L2 (hevc_v4l2m2m, h264_v4l2m2m),
+- *    projetée par mmap depuis /dev/videoN : le tampon du MFC est exporté en
+- *    dma-buf (VIDIOC_EXPBUF sur le descripteur du décodeur, retrouvé par
+- *    /proc/self/maps) et donné tel quel au G2D, sans copie ni maintenance
+- *    des caches (l'exportateur vb2 n'en fait pas, et le processeur n'a pas
+- *    touché l'image) ;
++ *  - expbuf : l'image vient d'un décodeur V4L2 (hevc_v4l2m2m, h264_v4l2m2m)
++ *    qui a exporté son tampon en dma-buf (VIDIOC_EXPBUF, une fois par
++ *    tampon ; donnée annexe AV_FRAME_DATA_PIXELSERVER_DMABUF) : donné tel
++ *    quel au G2D, sans copie, sans épinglage ni maintenance des caches
++ *    (exynos_mfc projette ses exports sans maintenance ; le processeur n'a
++ *    pas touché l'image) ;
+  *  - userptr : adresses de l'image (pages épinglées par le pilote) ; pour
+  *    une image V4L2, sans nettoyage des caches (G2D_LAYERFLAG_NO_CACHECLEAN) ;
+  *  - copy : copie dans un dma-buf du tas « system ».
+  * La sortie est un dma-buf du tas « system » projeté en mémoire : une image
+- * ordinaire pour la suite (encodeur v4l2m2m, hwupload…).
++ * ordinaire pour la suite (hwupload, encodeur logiciel…), marquée par la
++ * donnée annexe AV_FRAME_DATA_PIXELSERVER_DMABUF : les encodeurs v4l2m2m
++ * l'importent alors sans copie (file OUTPUT en DMABUF).
+  *
+  * Le G2D n'a pas de chemin YCbCr -> YCbCr direct : il passe par du RVB avec
+  * la matrice de l'image (601/709/2020, plage limitée ou pleine), sans
+@@ -61,7 +63,6 @@
+  * logiciel pour le mappage (erreur si le G2D manque ou échoue).
+  */
+ 
+-#include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <math.h>
+@@ -71,11 +72,8 @@
+ #include <unistd.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+-#include <sys/stat.h>
+-#include <sys/sysmacros.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
+-#include <linux/videodev2.h>
+ 
+ #include "libavutil/buffer.h"
+ #include "libavutil/imgutils.h"
+@@ -744,14 +742,14 @@ enum { TONS_AUCUN = -1, TONS_BT2390 = G2D_HDR_BT2390, TONS_HABLE = G2D_HDR_HABLE
+ enum { MODE_EXPBUF, MODE_USERPTR, MODE_COPIE, MODE_LOGICIEL, MODE_NB };
+ static const char *const noms_modes[MODE_NB] = { "expbuf", "userptr", "copy", "swscale" };
+ 
+-#define NB_EXPORTS 64
++#define NB_PROJECTIONS 64
+ 
+-/* Projection V4L2 (mmap d'un tampon MMAP) reconnue, et son export dma-buf. */
+-typedef struct G2DExport {
++/* Tampon d'image vu dans /proc/self/maps : projection V4L2 ou non. */
++typedef struct G2DProjection {
+     const uint8_t *debut;
+     size_t         taille;
+-    int            fd;      ///< dma-buf exporté, ou -1 (projection V4L2 sans export)
+-} G2DExport;
++    int            v4l2;
++} G2DProjection;
+ 
+ /* Tampon dma-buf du tas « system », projeté. */
+ typedef struct G2DTampon {
+@@ -789,9 +787,8 @@ typedef struct ScaleG2DContext {
+     int64_t nb_tons;        ///< images passées par le mappage de tons
+     int avert_trc;          ///< avertissement « source non PQ » donné
+ 
+-    G2DExport exports[NB_EXPORTS];
+-    int nb_exports;
+-    int export_refuse;      ///< EXPBUF impossible : ne plus essayer
++    G2DProjection projections[NB_PROJECTIONS];
++    int nb_projections;
+ 
+     struct SwsContext *sws;
+ 
+@@ -838,14 +835,6 @@ static av_cold int scale_g2d_init(AVFilterContext *ctx)
+     return 0;
+ }
+ 
+-static void vider_exports(ScaleG2DContext *s)
+-{
+-    for (int i = 0; i < s->nb_exports; i++)
+-        if (s->exports[i].fd >= 0)
+-            close(s->exports[i].fd);
+-    s->nb_exports = 0;
+-}
+-
+ static av_cold void scale_g2d_uninit(AVFilterContext *ctx)
+ {
+     ScaleG2DContext *s = ctx->priv;
+@@ -865,7 +854,6 @@ static av_cold void scale_g2d_uninit(AVFilterContext *ctx)
+         av_log(ctx, AV_LOG_INFO, "%"PRId64" images HDR10 -> SDR par le bloc HDR du G2D\n",
+                s->nb_tons);
+ 
+-    vider_exports(s);
+     av_buffer_pool_uninit(&s->pool_sortie);
+     av_buffer_pool_uninit(&s->pool_entree);
+     sws_freeContext(s->sws);
+@@ -931,10 +919,16 @@ static int scale_g2d_config_output(AVFilterLink *outlink)
+ 
+     av_buffer_pool_uninit(&s->pool_sortie);
+     av_buffer_pool_uninit(&s->pool_entree);
++    /* entrée renégociée : ses tampons ont pu être libérés, et leurs adresses
++     * reprises par d'autres ; les réponses gardées ne valent plus */
++    s->nb_projections = 0;
+     s->cle_extra = -1;
+     s->crete_extra = -1;
+     s->pas_sortie = FFALIGN(w * (outlink->format == AV_PIX_FMT_P010 ? 2 : 1), 64);
+-    s->taille_sortie = FFALIGN((size_t)s->pas_sortie * h * 3 / 2, 4096);
++    /* hauteur arrondie à 32 lignes : l'encodeur MFC lit l'image par
++     * macroblocs et exige un tampon importé de pas × ALIGN(h, 16) × 3 / 2
++     * octets au moins (sortie donnée sans copie à h264_v4l2m2m) */
++    s->taille_sortie = FFALIGN((size_t)s->pas_sortie * FFALIGN(h, 32) * 3 / 2, 4096);
+     av_log(ctx, AV_LOG_VERBOSE, "%dx%d %s -> %dx%d %s%s\n", inlink->w, inlink->h,
+            av_get_pix_fmt_name(inlink->format), w, h,
+            av_get_pix_fmt_name(outlink->format), s->logiciel ? " (swscale)" : "");
+@@ -1005,171 +999,76 @@ static AVBufferRef *tampon_pool(ScaleG2DContext *s, AVBufferPool **pool, size_t
+     return av_buffer_pool_get(*pool);
+ }
+ 
+-/* --- images d'un décodeur V4L2 : projection et export --- */
++/* --- images d'un décodeur V4L2 --- */
+ 
+ /*
+- * La projection V4L2 qui contient [p, p + n), d'après /proc/self/maps :
+- * périphérique caractère /dev/video*, décalage = mem_offset du tampon.
+- * Renvoie 0 et remplit début/fin/décalage/inode, ou une erreur.
++ * Dma-buf de l'image (donnée annexe AV_FRAME_DATA_PIXELSERVER_DMABUF, posée
++ * par les décodeurs v4l2m2m sur les tampons qu'ils exportent par
++ * VIDIOC_EXPBUF, une fois par tampon), s'il contient les deux plans.
+  */
+-static int projection_v4l2(const uint8_t *p, size_t n, uintptr_t *debut,
+-                           uintptr_t *fin, uint64_t *decalage, ino_t *inode,
+-                           dev_t *dev)
++static const AVPixelServerDmabuf *dmabuf_image(const AVFrame *in, const uint32_t len[2])
+ {
+-    char ligne[512];
+-    FILE *f = fopen("/proc/self/maps", "re");
+-    int ret = AVERROR(ENOENT);
+-
+-    if (!f)
+-        return AVERROR(errno);
+-    while (fgets(ligne, sizeof(ligne), f)) {
+-        unsigned long d, e, ino;
+-        unsigned long long off;
+-        unsigned maj, min;
+-        int pos = 0;
+-
+-        if (sscanf(ligne, "%lx-%lx %*s %llx %x:%x %lu %n", &d, &e, &off,
+-                   &maj, &min, &ino, &pos) < 6 || !pos)
+-            continue;
+-        if ((uintptr_t)p < d || (uintptr_t)p >= e)
+-            continue;
+-        if ((uintptr_t)p + n > e || strncmp(ligne + pos, "/dev/video", 10))
+-            break;
+-        *debut = d;
+-        *fin = e;
+-        *decalage = off;
+-        *inode = ino;
+-        *dev = makedev(maj, min);
+-        ret = 0;
+-        break;
+-    }
+-    fclose(f);
+-    return ret;
+-}
++    const AVFrameSideData *sd = av_frame_get_side_data(in, AV_FRAME_DATA_PIXELSERVER_DMABUF);
++    const AVPixelServerDmabuf *d;
+ 
+-/* Exporte le plan du tampon MMAP projeté au décalage donné, ou -1. */
+-static int exporter(void *log, ino_t inode, dev_t dev, uint64_t decalage)
+-{
+-    static const uint32_t types[] = {
+-        V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, V4L2_BUF_TYPE_VIDEO_CAPTURE,
+-        V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, V4L2_BUF_TYPE_VIDEO_OUTPUT,
+-    };
+-    DIR *d = opendir("/proc/self/fd");
+-    struct dirent *e;
+-    int res = -1;
+-
+-    if (!d)
+-        return -1;
+-    while (res < 0 && (e = readdir(d))) {
+-        struct stat st;
+-        int fd = atoi(e->d_name);
+-
+-        if (e->d_name[0] < '0' || e->d_name[0] > '9' ||
+-            fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode) ||
+-            st.st_ino != inode || st.st_dev != dev)
+-            continue;
+-        for (int t = 0; res < 0 && t < FF_ARRAY_ELEMS(types); t++) {
+-            int mp = types[t] == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE ||
+-                     types[t] == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
+-            for (uint32_t i = 0; res < 0 && i < VIDEO_MAX_FRAME; i++) {
+-                struct v4l2_plane plans[VIDEO_MAX_PLANES] = { 0 };
+-                struct v4l2_buffer b = {
+-                    .type = types[t], .memory = V4L2_MEMORY_MMAP, .index = i,
+-                };
+-                struct v4l2_exportbuffer x = {
+-                    .type = types[t], .index = i, .flags = O_RDONLY | O_CLOEXEC,
+-                };
+-                int trouve = -1;
+-
+-                if (mp) {
+-                    b.m.planes = plans;
+-                    b.length = VIDEO_MAX_PLANES;
+-                }
+-                if (ioctl(fd, VIDIOC_QUERYBUF, &b) < 0)
+-                    break;
+-                if (mp) {
+-                    for (uint32_t p = 0; p < b.length; p++)
+-                        if (plans[p].m.mem_offset == decalage)
+-                            trouve = p;
+-                } else if (b.m.offset == decalage) {
+-                    trouve = 0;
+-                }
+-                if (trouve < 0)
+-                    continue;
+-                x.plane = trouve;
+-                if (ioctl(fd, VIDIOC_EXPBUF, &x) < 0) {
+-                    av_log(log, AV_LOG_VERBOSE, "VIDIOC_EXPBUF : %s\n",
+-                           av_err2str(AVERROR(errno)));
+-                    closedir(d);
+-                    return -2;
+-                }
+-                res = x.fd;
+-            }
+-        }
+-    }
+-    closedir(d);
+-    return res;
++    if (!sd || sd->size < sizeof(*d))
++        return NULL;
++    d = (const AVPixelServerDmabuf *)sd->data;
++    if (d->fd < 0 || !in->buf[0] || in->buf[0]->data < d->base ||
++        in->buf[0]->data + in->buf[0]->size > d->base + d->size)
++        return NULL;
++    for (int i = 0; i < 2; i++)
++        if (in->data[i] < d->base || in->data[i] + len[i] > d->base + d->size)
++            return NULL;
++    return d;
+ }
+ 
+ /*
+- * Projection V4L2 de l'octet p (tampon frame->buf[] qui le contient), mise en
+- * cache : NULL si l'image ne vient pas d'un tampon MMAP de V4L2.
++ * L'octet p est-il dans une projection d'un tampon MMAP de V4L2 (/dev/video*,
++ * d'après /proc/self/maps) ? Réponse gardée par tampon (frame->buf[]).
++ * Sert à USERPTR : une image V4L2 n'a pas été écrite par le processeur, le
++ * nettoyage des caches est inutile. (Le décalage de la projection ne
++ * désigne pas le tampon : vb2 le remet à 0.)
+  */
+-static const G2DExport *chercher_export(AVFilterContext *ctx, const AVFrame *in,
+-                                        const uint8_t *p, size_t n, int exporter_aussi)
++static int projection_v4l2(AVFilterContext *ctx, const AVFrame *in, const uint8_t *p, size_t n)
+ {
+     ScaleG2DContext *s = ctx->priv;
+     const AVBufferRef *ref = NULL;
+-    G2DExport *x;
+-    uintptr_t debut, fin;
+-    uint64_t decalage;
+-    ino_t inode;
+-    dev_t dev;
++    char ligne[512];
++    FILE *f;
++    int ret = 0;
+ 
+     for (int i = 0; i < AV_NUM_DATA_POINTERS && in->buf[i]; i++)
+         if (p >= in->buf[i]->data && p + n <= in->buf[i]->data + in->buf[i]->size)
+             ref = in->buf[i];
+     if (!ref)
+-        return NULL;
+-    for (int i = 0; i < s->nb_exports; i++) {
+-        x = &s->exports[i];
+-        if (x->debut == ref->data && x->taille == ref->size) {
+-            if (x->fd == -1 && exporter_aussi && !s->export_refuse)
+-                break;              /* connue, export à tenter */
+-            return x;
+-        }
+-    }
+-    if (projection_v4l2(ref->data, ref->size, &debut, &fin, &decalage, &inode, &dev) < 0 ||
+-        debut != (uintptr_t)ref->data)
+-        return NULL;
+-    x = NULL;
+-    for (int i = 0; i < s->nb_exports; i++)
+-        if (s->exports[i].debut == ref->data && s->exports[i].taille == ref->size)
+-            x = &s->exports[i];
+-    if (!x) {
+-        if (s->nb_exports == NB_EXPORTS)
+-            vider_exports(s);
+-        x = &s->exports[s->nb_exports++];
+-        x->debut = ref->data;
+-        x->taille = ref->size;
+-        x->fd = -1;
+-    }
+-    if (exporter_aussi && !s->export_refuse && x->fd == -1) {
+-        int fd = exporter(ctx, inode, dev, decalage);
+-        if (fd == -2) {
+-            s->export_refuse = 1;
+-            av_log(ctx, AV_LOG_WARNING, "export dma-buf du décodeur V4L2 refusé : USERPTR\n");
+-        } else if (fd >= 0) {
+-            struct stat st;
+-            /* la taille du dma-buf doit couvrir la projection */
+-            if (fstat(fd, &st) == 0 && st.st_size && (size_t)st.st_size < ref->size) {
+-                close(fd);
+-                fd = -1;
+-            }
+-            x->fd = fd;
+-        }
++        return 0;
++    for (int i = 0; i < s->nb_projections; i++)
++        if (s->projections[i].debut == ref->data && s->projections[i].taille == ref->size)
++            return s->projections[i].v4l2;
++    f = fopen("/proc/self/maps", "re");
++    if (!f)
++        return 0;
++    while (fgets(ligne, sizeof(ligne), f)) {
++        unsigned long d, e;
++        int pos = 0;
++
++        if (sscanf(ligne, "%lx-%lx %*s %*x %*x:%*x %*u %n", &d, &e, &pos) < 2 || !pos)
++            continue;
++        if ((uintptr_t)ref->data < d || (uintptr_t)ref->data >= e)
++            continue;
++        ret = (uintptr_t)ref->data == d && (uintptr_t)ref->data + ref->size <= e &&
++              !strncmp(ligne + pos, "/dev/video", 10);
++        break;
+     }
+-    return x;
++    fclose(f);
++    if (s->nb_projections == NB_PROJECTIONS)
++        s->nb_projections = 0;
++    s->projections[s->nb_projections].debut = ref->data;
++    s->projections[s->nb_projections].taille = ref->size;
++    s->projections[s->nb_projections].v4l2 = ret;
++    s->nb_projections++;
++    return ret;
+ }
+ 
+ /* --- registres --- */
+@@ -1368,18 +1267,16 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+     if (in->linesize[0] == in->linesize[1] && in->linesize[0] > 0 &&
+         !(in->linesize[0] % bpp_in) && !((in->linesize[0] / bpp_in) & 1) &&
+         in->linesize[0] / bpp_in <= G2D_MAX_SIZE && entree != ENTREE_COPIE) {
+-        const G2DExport *x0 = chercher_export(ctx, in, in->data[0], len_in[0],
+-                                              entree != ENTREE_USERPTR);
+-        const G2DExport *x1 = x0 ? chercher_export(ctx, in, in->data[1], len_in[1],
+-                                                   entree != ENTREE_USERPTR) : NULL;
++        const AVPixelServerDmabuf *d = entree != ENTREE_USERPTR ? dmabuf_image(in, len_in) : NULL;
+ 
+-        if (x0 && x0 == x1 && x0->fd >= 0 && entree != ENTREE_USERPTR) {
+-            couche_plans(&source, G2D_BUFTYPE_DMABUF, plans_in, x0->fd, x0->debut, len_in);
++        if (d) {
++            couche_plans(&source, G2D_BUFTYPE_DMABUF, plans_in, d->fd, d->base, len_in);
+             mode = MODE_EXPBUF;
+         } else if (entree != ENTREE_EXPBUF) {
+             couche_plans(&source, G2D_BUFTYPE_USERPTR, plans_in, -1, NULL, len_in);
+             /* image V4L2 (écrite par le MFC, jamais par le processeur) */
+-            if (x0 && x1)
++            if (projection_v4l2(ctx, in, in->data[0], len_in[0]) &&
++                projection_v4l2(ctx, in, in->data[1], len_in[1]))
+                 source.flags |= G2D_LAYERFLAG_NO_CACHECLEAN;
+             mode = MODE_USERPTR;
+         }
+@@ -1478,19 +1375,20 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+     t.commands.extra = s->extra;
+     t.commands.num_extra_regs = s->nb_extra;
+ 
+-    if (ts)
+-        synchro(ref_sortie, DMA_BUF_SYNC_START | DMA_BUF_SYNC_WRITE);
++    /*
++     * Pas de DMA_BUF_IOCTL_SYNC sur la cible : le pilote du G2D projette le
++     * dma-buf à chaque travail (nettoyage des caches) et le libère à la fin
++     * (invalidation, DMA_FROM_DEVICE) : le processeur relit ensuite la
++     * mémoire. Ces appels étaient sans effet tant que personne d'autre
++     * n'était attaché ; avec l'encodeur MFC attaché (sortie donnée sans
++     * copie), chacun coûtait un passage de maintenance sur toute l'image.
++     */
+     t0 = av_gettime_relative();
+     if (ioctl(s->g2d, G2D_IOC_PROCESS, &t) < 0)
+         ret = AVERROR(errno);
+     else if (t.flags & G2D_FLAG_ERROR)
+         ret = AVERROR(EIO);
+     s->ioctl_us += av_gettime_relative() - t0;
+-    if (ts) {
+-        synchro(ref_sortie, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
+-        synchro(ref_sortie, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
+-        synchro(ref_sortie, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
+-    }
+     av_buffer_unref(&copie);
+     if (ret < 0) {
+         av_log(ctx, AV_LOG_WARNING, "G2D (%s) : %s\n", noms_modes[mode], av_err2str(ret));
+@@ -1516,6 +1414,17 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+             av_frame_remove_side_data(out, hdr_sd[i]);
+         s->nb_tons++;
+     }
++    /* sortie dans un dma-buf : l'encodeur v4l2m2m peut l'importer sans copie */
++    if (ts) {
++        AVFrameSideData *sd = av_frame_new_side_data(out, AV_FRAME_DATA_PIXELSERVER_DMABUF,
++                                                     sizeof(AVPixelServerDmabuf));
++        if (sd) {
++            AVPixelServerDmabuf *d = (AVPixelServerDmabuf *)sd->data;
++            d->fd   = ts->fd;
++            d->size = ts->taille;
++            d->base = ts->ptr;
++        }
++    }
+     return 0;
+ }
+ 
+@@ -1564,6 +1473,8 @@ static int scale_g2d_filter_frame(AVFilterLink *inlink, AVFrame *in)
+         ret = av_frame_copy_props(out, in);
+         if (ret < 0)
+             goto fin;
++        /* celle de l'entrée (scale_g2d en chaîne) ne vaut pas pour la sortie */
++        av_frame_remove_side_data(out, AV_FRAME_DATA_PIXELSERVER_DMABUF);
+         ret = traiter_g2d(ctx, in, out, ref, s->copie_forcee ? ENTREE_COPIE : s->input);
+         /* refus du chemin sans copie : une seconde chance par copie */
+         if (ret < 0 && ret != AVERROR(ENOTSUP) && s->input == ENTREE_AUTO &&
+@@ -1597,6 +1508,7 @@ static int scale_g2d_filter_frame(AVFilterLink *inlink, AVFrame *in)
+     ret = av_frame_copy_props(out, in);
+     if (ret < 0)
+         goto fin;
++    av_frame_remove_side_data(out, AV_FRAME_DATA_PIXELSERVER_DMABUF);
+     ret = traiter_logiciel(ctx, in, out);
+     if (ret < 0)
+         goto fin;
+diff --git a/libavutil/frame.h b/libavutil/frame.h
+index 1fd296aa83..775bdd2f7b 100644
+--- a/libavutil/frame.h
++++ b/libavutil/frame.h
+@@ -312,8 +312,30 @@ enum AVFrameSideDataType {
+      * struct defined in libavutil/gain_map.h.
+      */
+     AV_FRAME_DATA_GAIN_MAP_PARAMS,
++
++    /**
++     * Pixel Server : les plans de l'image sont dans un dma-buf projeté en
++     * mémoire. La charge est une AVPixelServerDmabuf. Posé par le filtre
++     * scale_g2d sur ses images de sortie, lu par les encodeurs v4l2m2m
++     * (file OUTPUT en V4L2_MEMORY_DMABUF : l'image passe au codec sans
++     * copie). Ajout propre à pixel-server-ffmpeg-gs101.
++     */
++    AV_FRAME_DATA_PIXELSERVER_DMABUF,
+ };
+ 
++/**
++ * Charge de AV_FRAME_DATA_PIXELSERVER_DMABUF. Le descripteur appartient au
++ * producteur et reste ouvert tant que le tampon de l'image (buf[0]) vit ;
++ * un consommateur qui garde l'image au-delà doit en garder une référence.
++ * Une image recopiée (filtre qui écrit ailleurs) garde la donnée annexe :
++ * le consommateur vérifie que data[0] == base avant de s'en servir.
++ */
++typedef struct AVPixelServerDmabuf {
++    int fd;                 ///< dma-buf
++    uint64_t size;          ///< taille du dma-buf, en octets
++    const uint8_t *base;    ///< adresse de sa projection (décalage 0)
++} AVPixelServerDmabuf;
++
+ enum AVActiveFormatDescription {
+     AV_AFD_SAME         = 8,
+     AV_AFD_4_3          = 9,
+diff --git a/libavutil/side_data.c b/libavutil/side_data.c
+index 0d0289a9b6..093a262cd3 100644
+--- a/libavutil/side_data.c
++++ b/libavutil/side_data.c
+@@ -64,6 +64,7 @@ static const AVSideDataDescriptor sd_props[] = {
+     [AV_FRAME_DATA_RAW_COLOR_PARAMS]            = { "RAW camera color parameters",                  AV_SIDE_DATA_PROP_GLOBAL | AV_SIDE_DATA_PROP_COLOR_DEPENDENT },
+     [AV_FRAME_DATA_DOWNMIX_MATRIX]              = { "Downmix Matrix",                               AV_SIDE_DATA_PROP_CHANNEL_DEPENDENT },
+     [AV_FRAME_DATA_GAIN_MAP_PARAMS]             = { "Gain map parameters",                          AV_SIDE_DATA_PROP_GLOBAL | AV_SIDE_DATA_PROP_COLOR_DEPENDENT },
++    [AV_FRAME_DATA_PIXELSERVER_DMABUF]          = { "Pixel Server dma-buf" },
+ };
+ 
+ const AVSideDataDescriptor *av_frame_side_data_desc(enum AVFrameSideDataType type)

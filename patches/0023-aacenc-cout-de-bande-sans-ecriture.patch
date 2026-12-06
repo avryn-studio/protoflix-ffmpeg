@@ -1,0 +1,61 @@
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -129,6 +129,58 @@
+     } else {
+         off = aac_cb_maxval[cb];
+     }
++    /* ProtoFlix: the cost alone, for unsigned books (the band curves) */
++    if (BT_UNSIGNED && !pb && !out) {
++        const int range = aac_cb_range[cb];
++        const uint8_t *sbits = ff_aac_spectral_bits[cb-1];
++        const float *cvec = ff_aac_codebook_vectors[cb-1];
++        /* quant()'s float, for the whole band at once: the same operations
++         * per coefficient, now in vectors and out of the pairs' chain */
++        LOCAL_ALIGNED_32(float, qf, [96]);
++        if (BT_ESC)
++            for (int i = 0; i < size; i++) {
++                float a = fabsf(in[i]) * Q;
++                qf[i] = sqrtf(a * sqrtf(a)) + ROUNDING;
++            }
++        for (int i = 0; i < size; i += dim) {
++            const int *q = qcoefs + i;
++            int curidx = q[0];
++            int curbits;
++            float rd = 0.0f;
++            for (int j = 1; j < dim; j++)
++                curidx = curidx * range + q[j];
++            curbits = sbits[curidx];
++            for (int j = 0; j < dim; j++) {
++                const float t = fabsf(in[i+j]);
++                float quantized, di;
++                if (BT_ESC && q[j] == 16) {
++                    if (t >= CLIPPED_ESCAPE) {
++                        quantized = CLIPPED_ESCAPE;
++                        curbits += 21;
++                    } else {
++                        int c = av_clip_uintp2((int)qf[i+j], 13);
++                        quantized = esc_pow43[c]*IQ;
++                        curbits += av_log2(c)*2 - 4 + 1;
++                    }
++                } else {
++                    quantized = cvec[curidx*dim + j]*IQ;
++                }
++                di = t - quantized;
++                curbits += q[j] != 0;
++                qenergy += quantized*quantized;
++                rd += di*di;
++            }
++            cost    += rd * lambda + curbits;
++            resbits += curbits;
++            if (cost >= uplim)
++                return uplim;
++        }
++        if (bits)
++            *bits = resbits;
++        if (energy)
++            *energy = qenergy;
++        return cost;
++    }
+     for (int i = 0; i < size; i += dim) {
+         const float *vec;
+         int *quants = qcoefs + i;

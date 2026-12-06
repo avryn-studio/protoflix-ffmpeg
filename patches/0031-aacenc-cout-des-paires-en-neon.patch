@@ -1,0 +1,144 @@
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -65,10 +65,127 @@
+ /* c * cbrtf(c), the reconstruction of every escape magnitude c */
+ static float esc_pow43[1 << 13];
+ 
++#if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++#include <arm_neon.h>
++
++/* each pair book's value of a quantized magnitude q < 16: the vectors of
++ * books 7 to 11 are, coefficient by coefficient, these values (all checked) */
++static float book_vals[12][16];
++
++/* ProtoFlix (2026-11-29), aarch64: four coefficients of a pair book in NEON,
++ * |in|, their quantized value, d^2 and their bits (q != 0, the escape's) */
++static av_always_inline void pairs_quantized(const float *in, const int *qcoefs, int esc,
++                                             const uint8x16x4_t tab, const float *pow43,
++                                             float Q, float32x4_t viq, float clipped, float rounding,
++                                             float32x4_t *d2, int32x4_t *nbits)
++{
++    const int32x4_t q   = vld1q_s32(qcoefs);
++    const float32x4_t t = vabsq_f32(vld1q_f32(in));
++    /* the bytes of vals[q]: 4q, 4q+1, 4q+2, 4q+3 (q <= 16; 16 gives 0) */
++    const uint8x16_t ix = vreinterpretq_u8_s32(vaddq_s32(vmulq_n_s32(q, 0x04040404),
++                                                         vdupq_n_s32(0x03020100)));
++    float32x4_t quantized = vmulq_f32(vreinterpretq_f32_u8(vqtbl4q_u8(tab, ix)), viq);
++    /* curbits += q != 0 */
++    int32x4_t nb = vreinterpretq_s32_u32(vshrq_n_u32(vtstq_s32(q, q), 31));
++    float32x4_t di;
++
++    if (esc) {
++        const uint32x4_t isesc = vceqq_s32(q, vdupq_n_s32(16));
++        if (vmaxvq_u32(isesc)) {
++            /* quant(): sqrtf(a * sqrtf(a)) + rounding, a = t * Q, then
++             * av_clip_uintp2(, 13); fsqrt rounds as the scalar sqrt */
++            const float32x4_t a  = vmulq_n_f32(t, Q);
++            const float32x4_t qf = vaddq_f32(vsqrtq_f32(vmulq_f32(a, vsqrtq_f32(a))),
++                                             vdupq_n_f32(rounding));
++            const int32x4_t c = vminq_s32(vmaxq_s32(vcvtq_s32_f32(qf), vdupq_n_s32(0)),
++                                          vdupq_n_s32((1 << 13) - 1));
++            const float32x4_t pw = { pow43[vgetq_lane_s32(c, 0)], pow43[vgetq_lane_s32(c, 1)],
++                                     pow43[vgetq_lane_s32(c, 2)], pow43[vgetq_lane_s32(c, 3)] };
++            const uint32x4_t clip = vcgeq_f32(t, vdupq_n_f32(clipped));
++            /* av_log2(c)*2 - 4 + 1; av_log2(0) is 0, as for c | 1 */
++            const int32x4_t lg = vsubq_s32(vdupq_n_s32(31), vclzq_s32(vorrq_s32(c, vdupq_n_s32(1))));
++            const int32x4_t eb = vbslq_s32(clip, vdupq_n_s32(21),
++                                           vsubq_s32(vaddq_s32(lg, lg), vdupq_n_s32(3)));
++            quantized = vbslq_f32(isesc, vbslq_f32(clip, vdupq_n_f32(clipped), vmulq_f32(pw, viq)),
++                                  quantized);
++            nb = vaddq_s32(nb, vandq_s32(vreinterpretq_s32_u32(isesc), eb));
++        }
++    }
++    di = vsubq_f32(t, quantized);
++    *d2 = vmulq_f32(di, di);
++    *nbits = nb;
++}
++
++/* Pair books (7 to 11), the cost alone: eight coefficients, four pairs, at a
++ * time, the same operations on the same operands as the C. A pair's rd, 0 + d0^2
++ * + d1^2, is d0^2 + d1^2 (faddp); rd * lambda + curbits for four pairs at once;
++ * only the sum and its stop at uplim go pair by pair, in order. */
++static av_always_inline float cost_pairs_neon(const float *in, const int *qcoefs,
++                                              int size, int esc, int range,
++                                              const uint8_t *sbits, const float *vals,
++                                              const float *pow43,
++                                              float Q, float IQ, float clipped,
++                                              float rounding, float lambda,
++                                              float uplim, int *bits)
++{
++    const float32x4_t viq = vdupq_n_f32(IQ);
++    const uint8x16x4_t tab = vld1q_u8_x4((const uint8_t *)vals);
++    const int32x4_t rmul = { range, 1, range, 1 };
++    float cost = 0.0f;
++    int resbits = 0, i = 0;
++
++    for (; i + 8 <= size; i += 8) {
++        float32x4_t d2a, d2b, term;
++        int32x4_t nba, nbb, idx, cb;
++        float tm[4];
++        pairs_quantized(in + i,     qcoefs + i,     esc, tab, pow43, Q, viq, clipped, rounding, &d2a, &nba);
++        pairs_quantized(in + i + 4, qcoefs + i + 4, esc, tab, pow43, Q, viq, clipped, rounding, &d2b, &nbb);
++        idx = vpaddq_s32(vmulq_s32(vld1q_s32(qcoefs + i), rmul), vmulq_s32(vld1q_s32(qcoefs + i + 4), rmul));
++        cb  = (int32x4_t){ sbits[vgetq_lane_s32(idx, 0)], sbits[vgetq_lane_s32(idx, 1)],
++                           sbits[vgetq_lane_s32(idx, 2)], sbits[vgetq_lane_s32(idx, 3)] };
++        cb  = vaddq_s32(cb, vpaddq_s32(nba, nbb));
++        term = vaddq_f32(vmulq_n_f32(vpaddq_f32(d2a, d2b), lambda), vcvtq_f32_s32(cb));
++        vst1q_f32(tm, term);
++        for (int p = 0; p < 4; p++) {
++            cost += tm[p];
++            if (cost >= uplim)
++                return uplim;
++        }
++        resbits += vaddvq_s32(cb);
++    }
++    if (i < size) {
++        float32x4_t d2a, term;
++        int32x4_t nba, idx, cb;
++        float tm[4];
++        pairs_quantized(in + i, qcoefs + i, esc, tab, pow43, Q, viq, clipped, rounding, &d2a, &nba);
++        idx = vpaddq_s32(vmulq_s32(vld1q_s32(qcoefs + i), rmul), vdupq_n_s32(0));
++        cb  = (int32x4_t){ sbits[vgetq_lane_s32(idx, 0)], sbits[vgetq_lane_s32(idx, 1)], 0, 0 };
++        cb  = vaddq_s32(cb, vpaddq_s32(nba, vdupq_n_s32(0)));
++        term = vaddq_f32(vmulq_n_f32(vpaddq_f32(d2a, d2a), lambda), vcvtq_f32_s32(cb));
++        vst1q_f32(tm, term);
++        for (int p = 0; p < 2; p++) {
++            cost += tm[p];
++            if (cost >= uplim)
++                return uplim;
++        }
++        resbits += vgetq_lane_s32(cb, 0) + vgetq_lane_s32(cb, 1);
++    }
++    if (bits)
++        *bits = resbits;
++    return cost;
++}
++#endif
++
+ av_cold void ff_aac_coder_init_tables(void)
+ {
+     for (int c = 0; c < FF_ARRAY_ELEMS(esc_pow43); c++)
+         esc_pow43[c] = c * cbrtf(c);
++#if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++    /* the first coefficient of the vector (q, 0): index q * range */
++    for (int cb = 7; cb <= 11; cb++)
++        for (int q = 0; q < aac_cb_range[cb] && q < 16; q++)
++            book_vals[cb][q] = ff_aac_codebook_vectors[cb-1][q * aac_cb_range[cb] * 2];
++#endif
+ }
+ 
+ typedef float (*quantize_and_encode_band_func)(struct AACEncContext *s, PutBitContext *pb,
+@@ -131,6 +248,13 @@
+     }
+     /* ProtoFlix: the cost alone, for unsigned books (the band curves) */
+     if (BT_UNSIGNED && !pb && !out) {
++#if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++        /* pairs, no energy asked (the curves): in NEON, the same result */
++        if (BT_PAIR && !energy)
++            return cost_pairs_neon(in, qcoefs, size, BT_ESC, aac_cb_range[cb],
++                                   ff_aac_spectral_bits[cb-1], book_vals[cb], esc_pow43,
++                                   Q, IQ, CLIPPED_ESCAPE, ROUNDING, lambda, uplim, bits);
++#endif
+         const int range = aac_cb_range[cb];
+         const uint8_t *sbits = ff_aac_spectral_bits[cb-1];
+         const float *cvec = ff_aac_codebook_vectors[cb-1];

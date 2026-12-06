@@ -1,0 +1,191 @@
+diff --git a/libavformat/hlsenc.c b/libavformat/hlsenc.c
+index 326a933..d4073c6 100644
+--- a/libavformat/hlsenc.c
++++ b/libavformat/hlsenc.c
+@@ -89,6 +89,7 @@ typedef struct HLSSegment {
+ 
+     const char *key_uri;
+     char iv_string[KEYSIZE*2 + 1];
++    const char *init_filename; /* ProtoFlix (0091): fMP4, the EXT-X-MAP it needs */
+ 
+     struct HLSSegment *next;
+     double discont_program_date_time;
+@@ -172,6 +173,7 @@ typedef struct VariantStream {
+ 
+     char *fmp4_init_filename;
+     char *base_output_dirname;
++    int pf_reinits;      /* ProtoFlix (0091): init segments written after the first */
+ 
+     int encrypt_started;
+ 
+@@ -1105,6 +1107,7 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
+     } else {
+         av_bprint_chars(&bp, 0, 1);
+     }
++    av_bprintf(&bp, "%s%c", vs->fmp4_init_filename ? av_basename(vs->fmp4_init_filename) : "", 0);
+ 
+     en = ff_bprint_finalize_as_fam(&bp, &en0, offsetof(HLSSegment, buf));
+     if (!en)
+@@ -1113,6 +1116,7 @@ static int hls_append_segment(struct AVFormatContext *s, HLSContext *hls,
+     en->filename = en->buf;
+     en->sub_filename = NEXT(en->filename);
+     en->key_uri = NEXT(en->sub_filename);
++    en->init_filename = NEXT(en->key_uri);
+ #undef NEXT
+ 
+     if (!vs->segments)
+@@ -1565,6 +1569,7 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
+     static unsigned warned_non_file;
+     const char *key_uri = NULL;
+     char *iv_string = NULL;
++    const char *prev_init = NULL;
+     AVDictionary *options = NULL;
+     double prog_date_time = vs->initial_prog_date_time;
+     double *prog_date_time_p = (hls->flags & HLS_PROGRAM_DATE_TIME) ? &prog_date_time : NULL;
+@@ -1631,9 +1636,17 @@ static int hls_window(AVFormatContext *s, int last, VariantStream *vs)
+         }
+ 
+         if ((hls->segment_type == SEGMENT_TYPE_FMP4) && (en == vs->segments)) {
+-            ff_hls_write_init_file(byterange_mode ? hls->m3u8_out : vs->out, (hls->flags & HLS_SINGLE_FILE) ? en->filename : vs->fmp4_init_filename,
++            ff_hls_write_init_file(byterange_mode ? hls->m3u8_out : vs->out, (hls->flags & HLS_SINGLE_FILE) ? en->filename :
++                                   vs->pf_reinits ? en->init_filename : vs->fmp4_init_filename,
+                                    hls->flags & HLS_SINGLE_FILE, vs->init_range_length, 0);
++        } else if (hls->segment_type == SEGMENT_TYPE_FMP4 && vs->pf_reinits && prev_init &&
++                   strcmp(en->init_filename, prev_init)) {
++            /* ProtoFlix (0091): the encoding changed (RFC 8216, 6.2.1). */
++            if (!en->discont)
++                avio_printf(byterange_mode ? hls->m3u8_out : vs->out, "#EXT-X-DISCONTINUITY\n");
++            ff_hls_write_init_file(byterange_mode ? hls->m3u8_out : vs->out, en->init_filename, 0, 0, 0);
+         }
++        prev_init = en->init_filename;
+ 
+         ret = ff_hls_write_file_entry(byterange_mode ? hls->m3u8_out : vs->out, en->discont, byterange_mode,
+                                       en->duration, hls->flags & HLS_ROUND_DURATIONS,
+@@ -2429,6 +2442,88 @@ static int64_t append_single_file(AVFormatContext *s, VariantStream *vs)
+ 
+     return ret;
+ }
++/*
++ * ProtoFlix (0091): the video encoder was restarted with another size
++ * (ffmpeg -protoflix_reinit_file, patch 0090): its first packet carries the
++ * new parameter sets and size. The segment before it is closed, and the
++ * inner MP4 muxer made again from the new parameters: its moov goes into a
++ * new init segment, init<N>.mp4 next to the first (init.mp4 gives init1.mp4,
++ * init1.mp4 init2.mp4...), which the playlist maps after a discontinuity. The
++ * times go on: nothing is decoded again, and the player sees one playlist.
++ * fMP4 in files of their own only (no single file, no byte ranges).
++ */
++static char *pf_next_init_name(const char *name)
++{
++    const char *dot = strrchr(name, '.'), *base = av_basename(name);
++    const char *d;
++    long n = 0;
++    if (!dot || dot < base)
++        dot = name + strlen(name);
++    d = dot;
++    while (d > base && d[-1] >= '0' && d[-1] <= '9')
++        d--;
++    if (d < dot)
++        n = strtol(d, NULL, 10);
++    return av_asprintf("%.*s%ld%s", (int)(d - name), name, n + 1, dot);
++}
++
++static int pf_reinit_variant(AVFormatContext *s, VariantStream *vs, AVStream *st, const AVPacket *pkt)
++{
++    HLSContext *hls = s->priv_data;
++    size_t ex_size = 0, pc_size = 0;
++    const uint8_t *ex = av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &ex_size);
++    const uint8_t *pc = av_packet_get_side_data(pkt, AV_PKT_DATA_PARAM_CHANGE, &pc_size);
++    char *url, *init, *dir;
++    int ret;
++
++    if (!ex || !ex_size)
++        return 0;
++    /* The extradata of the stream's own first packet changes nothing. */
++    if (st->codecpar->extradata_size == ex_size && !memcmp(st->codecpar->extradata, ex, ex_size))
++        return 0;
++    if (hls->segment_type != SEGMENT_TYPE_FMP4 || (hls->flags & HLS_SINGLE_FILE) || hls->max_seg_size > 0 ||
++        vs->vtt_avf || hls->resend_init_file) {
++        av_log(s, AV_LOG_WARNING, "New video parameters ignored: fMP4 in separate files only\n");
++        return 0;
++    }
++    if ((ret = ff_alloc_extradata(st->codecpar, ex_size)) < 0)
++        return ret;
++    memcpy(st->codecpar->extradata, ex, ex_size);
++    if (pc && pc_size >= 12 && (AV_RL32(pc) & AV_SIDE_DATA_PARAM_CHANGE_DIMENSIONS)) {
++        st->codecpar->width  = AV_RL32(pc + 4);
++        st->codecpar->height = AV_RL32(pc + 8);
++    }
++
++    init = pf_next_init_name(vs->fmp4_init_filename);
++    dir  = pf_next_init_name(vs->base_output_dirname);
++    url  = av_strdup(vs->avf->url); /* the segment hls_start just named */
++    if (!init || !dir || !url) {
++        av_free(init); av_free(dir); av_free(url);
++        return AVERROR(ENOMEM);
++    }
++    av_free(vs->fmp4_init_filename);
++    vs->fmp4_init_filename = init;
++    av_free(vs->base_output_dirname);
++    vs->base_output_dirname = dir;
++
++    /* Nothing is left in the old muxer: the cut flushed its last fragment. */
++    ffio_free_dyn_buf(&vs->avf->pb);
++    avformat_free_context(vs->avf);
++    vs->avf = NULL;
++    if ((ret = hls_mux_init(s, vs)) < 0) {
++        av_free(url);
++        return ret;
++    }
++    ff_format_set_url(vs->avf, url);
++    if ((ret = avformat_write_header(vs->avf, NULL)) < 0)
++        return ret;
++    vs->init_range_length = 0;
++    vs->pf_reinits++;
++    av_log(s, AV_LOG_INFO, "New video parameters (%dx%d): init segment %s\n",
++           st->codecpar->width, st->codecpar->height, vs->fmp4_init_filename);
++    return 0;
++}
++
+ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
+ {
+     HLSContext *hls = s->priv_data;
+@@ -2437,6 +2532,7 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
+     int64_t end_pts = 0;
+     int is_ref_pkt = 1;
+     int ret = 0, can_split = 1, i, j;
++    int pf_switch = 0;
+     int stream_index = 0;
+     int range_length = 0;
+     const char *proto = NULL;
+@@ -2535,8 +2631,16 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
+     }
+ 
+     can_split = can_split && (pkt->pts - vs->end_pts > 0);
+-    if (vs->packets_written && can_split && (av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q) - vs->start_pts
+-                                                          >= end_pts)) {
++    {
++        /* ProtoFlix (0091): new parameters cut the segment here. */
++        size_t ex_size = 0;
++        const uint8_t *ex = st->codecpar->codec_type == AVMEDIA_TYPE_VIDEO ?
++                            av_packet_get_side_data(pkt, AV_PKT_DATA_NEW_EXTRADATA, &ex_size) : NULL;
++        pf_switch = ex && ex_size && (pkt->flags & AV_PKT_FLAG_KEY) &&
++                    !(st->codecpar->extradata_size == ex_size && !memcmp(st->codecpar->extradata, ex, ex_size));
++    }
++    if (vs->packets_written && (can_split || pf_switch) &&
++        (pf_switch || av_rescale_q(pkt->pts, st->time_base, AV_TIME_BASE_Q) - vs->start_pts >= end_pts)) {
+         int64_t new_start_pos;
+         int byterange_mode = (hls->flags & HLS_SINGLE_FILE) || (hls->max_seg_size > 0);
+         double cur_duration;
+@@ -2715,6 +2819,11 @@ static int hls_write_packet(AVFormatContext *s, AVPacket *pkt)
+         if (ret < 0) {
+             return ret;
+         }
++        if (pf_switch) {
++            if ((ret = pf_reinit_variant(s, vs, st, pkt)) < 0)
++                return ret;
++            oc = vs->avf;
++        }
+     }
+ 
+     vs->packets_written++;

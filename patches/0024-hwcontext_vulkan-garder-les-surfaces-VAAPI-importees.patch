@@ -1,0 +1,174 @@
+--- a/libavutil/hwcontext_vulkan.c
++++ b/libavutil/hwcontext_vulkan.c
+@@ -216,6 +216,25 @@
+ 
+     /* Set when physical device reports DEDICATED_ONLY for DMA-BUF export (try_export_flags) */
+     int export_requires_dedicated;
++
++#if CONFIG_VAAPI
++    /* ProtoFlix: the VAAPI surfaces already imported (vulkan_map_from_vaapi).
++     * A pool's surfaces come back frame after frame: each one's images,
++     * memory and semaphores are made once, not at every frame. */
++    struct {
++        const void *src_fc;
++        AVBufferRef *src_ref;   /* held: src_fc cannot be freed, then reused */
++        uintptr_t surface;
++        int flags;
++        uint32_t format;
++        uint32_t pitch;
++        uint64_t modifier;
++        AVVkFrame *f;
++    } va_cache[64];
++    int nb_va_cache;
++    pthread_mutex_t va_cache_lock;
++    int va_cache_lock_init;     /* set by vulkan_frames_init, before any map */
++#endif
+ } VulkanFramesPriv;
+ 
+ typedef struct AVVkFrameInternal {
+@@ -3056,11 +3075,25 @@
+     pthread_mutex_unlock(&vkf->internal->update_mutex);
+ }
+ 
++static void vulkan_frame_free(AVHWFramesContext *hwfc, AVVkFrame *f);
++
+ static void vulkan_frames_uninit(AVHWFramesContext *hwfc)
+ {
+     VulkanDevicePriv *p = hwfc->device_ctx->hwctx;
+     VulkanFramesPriv *fp = hwfc->hwctx;
+ 
++#if CONFIG_VAAPI
++    /* No frame of this context is left: none uses these any more. */
++    for (int i = 0; i < fp->nb_va_cache; i++) {
++        vulkan_frame_free(hwfc, fp->va_cache[i].f);
++        av_buffer_unref(&fp->va_cache[i].src_ref);
++    }
++    fp->nb_va_cache = 0;
++    if (fp->va_cache_lock_init)
++        pthread_mutex_destroy(&fp->va_cache_lock);
++    fp->va_cache_lock_init = 0;
++#endif
++
+     if (fp->modifier_info) {
+         if (fp->modifier_info->pDrmFormatModifiers)
+             av_freep(&fp->modifier_info->pDrmFormatModifiers);
+@@ -3262,6 +3295,13 @@
+                        ((hwctx->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR) &&
+                         !(hwctx->usage & VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR)));
+ 
++#if CONFIG_VAAPI
++    /* ProtoFlix: the lock of the VAAPI imports, made here, before any map
++     * (made at the first map, two threads could make it at once) */
++    if (!fp->va_cache_lock_init && !pthread_mutex_init(&fp->va_cache_lock, NULL))
++        fp->va_cache_lock_init = 1;
++#endif
++
+     /* Defaults */
+     if (!hwctx->nb_layers)
+         hwctx->nb_layers = 1;
+@@ -4024,6 +4064,96 @@
+ }
+ 
+ #if CONFIG_VAAPI
++/* A kept import: its images stay for the next time the surface comes. */
++static void vulkan_unmap_from_vaapi_cached(AVHWFramesContext *hwfc, HWMapDescriptor *hwmap)
++{
++}
++
++/*
++ * ProtoFlix: as vulkan_map_from_drm, the VAAPI surface's images taken from
++ * the cache when it was imported before (the same surface of the same
++ * frames context, the same flags, the same buffer), else imported and kept.
++ * Its state is set back to a fresh import's, the buffer having been written
++ * outside Vulkan since; the synchronisation is done at every frame, as for
++ * a fresh import. On an Intel N100, importing took 0.5 ms a frame
++ * (engine/ffmpeg/README.md, 2026-11-29).
++ */
++static int vulkan_map_from_vaapi_cached(AVHWFramesContext *hwfc, AVFrame *dst,
++                                        const AVFrame *drm, const AVFrame *src, int flags)
++{
++    VulkanFramesPriv *fp = hwfc->hwctx;
++    const AVDRMFrameDescriptor *desc = (AVDRMFrameDescriptor *)drm->data[0];
++    const void *src_fc = src->hw_frames_ctx->data;
++    const uintptr_t surface = (uintptr_t)src->data[3];
++    const uint32_t format = desc->layers[0].format;
++    const uint32_t pitch = desc->layers[0].planes[0].pitch;
++    const uint64_t modifier = desc->objects[0].format_modifier;
++    AVVkFrame *f = NULL;
++    int err, kept = 0;
++
++    if (!fp->va_cache_lock_init)
++        return vulkan_map_from_drm(hwfc, dst, drm, flags);
++    pthread_mutex_lock(&fp->va_cache_lock);
++    for (int i = 0; i < fp->nb_va_cache; i++) {
++        if (fp->va_cache[i].src_fc == src_fc && fp->va_cache[i].surface == surface &&
++            fp->va_cache[i].flags == flags) {
++            if (fp->va_cache[i].format == format && fp->va_cache[i].pitch == pitch &&
++                fp->va_cache[i].modifier == modifier) {
++                f = fp->va_cache[i].f;
++                kept = 1;
++            } else {
++                /* Another buffer behind the same surface: dropped. Not in
++                 * use: the surface is, through this frame, only here. */
++                vulkan_frame_free(hwfc, fp->va_cache[i].f);
++                av_buffer_unref(&fp->va_cache[i].src_ref);
++                fp->va_cache[i] = fp->va_cache[--fp->nb_va_cache];
++            }
++            break;
++        }
++    }
++    pthread_mutex_unlock(&fp->va_cache_lock);
++
++    if (f) {
++        for (int i = 0; i < ff_vk_count_images(f); i++) {
++            f->queue_family[i] = VK_QUEUE_FAMILY_EXTERNAL;
++            f->layout[i] = VK_IMAGE_LAYOUT_UNDEFINED;
++            f->access[i] = 0x0;
++        }
++    } else {
++        if ((err = vulkan_map_from_drm_frame_desc(hwfc, &f, drm, flags)))
++            return err;
++        pthread_mutex_lock(&fp->va_cache_lock);
++        if (fp->nb_va_cache < FF_ARRAY_ELEMS(fp->va_cache) &&
++            (fp->va_cache[fp->nb_va_cache].src_ref = av_buffer_ref(src->hw_frames_ctx))) {
++            fp->va_cache[fp->nb_va_cache].src_fc = src_fc;
++            fp->va_cache[fp->nb_va_cache].surface = surface;
++            fp->va_cache[fp->nb_va_cache].flags = flags;
++            fp->va_cache[fp->nb_va_cache].format = format;
++            fp->va_cache[fp->nb_va_cache].pitch = pitch;
++            fp->va_cache[fp->nb_va_cache].modifier = modifier;
++            fp->va_cache[fp->nb_va_cache].f = f;
++            fp->nb_va_cache++;
++            kept = 1;
++        }
++        pthread_mutex_unlock(&fp->va_cache_lock);
++    }
++
++    dst->data[0] = (uint8_t *)f;
++    dst->width   = drm->width;
++    dst->height  = drm->height;
++
++    err = ff_hwframe_map_create(dst->hw_frames_ctx, dst, drm,
++                                kept ? &vulkan_unmap_from_vaapi_cached : &vulkan_unmap_from_drm, f);
++    if (err < 0) {
++        if (!kept)
++            vulkan_frame_free(hwfc, f);
++        dst->data[0] = NULL;
++        return err;
++    }
++
++    return vulkan_map_from_drm_frame_sync(hwfc, dst, desc, flags);
++}
++
+ static int vulkan_map_from_vaapi(AVHWFramesContext *dst_fc,
+                                  AVFrame *dst, const AVFrame *src,
+                                  int flags)
+@@ -4046,7 +4176,7 @@
+     if (err < 0)
+         goto fail;
+ 
+-    err = vulkan_map_from_drm(dst_fc, dst, tmp, flags);
++    err = vulkan_map_from_vaapi_cached(dst_fc, dst, tmp, src, flags);
+     if (err < 0)
+         goto fail;
+ 

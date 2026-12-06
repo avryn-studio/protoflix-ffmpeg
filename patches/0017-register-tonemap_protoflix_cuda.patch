@@ -1,0 +1,32 @@
+--- a/libavfilter/allfilters.c
++++ b/libavfilter/allfilters.c
+@@ -509,6 +509,7 @@
+ extern const FFFilter ff_vf_tmix;
+ extern const FFFilter ff_vf_tonemap;
+ extern const FFFilter ff_vf_tonemap_protoflix;
++extern const FFFilter ff_vf_tonemap_protoflix_cuda;
+ extern const FFFilter ff_vf_tonemap_opencl;
+ extern const FFFilter ff_vf_tonemap_vaapi;
+ extern const FFFilter ff_vf_tpad;
+--- a/libavfilter/Makefile
++++ b/libavfilter/Makefile
+@@ -540,6 +540,8 @@
+ OBJS-$(CONFIG_TMIX_FILTER)                   += vf_mix.o framesync.o
+ OBJS-$(CONFIG_TONEMAP_FILTER)                += vf_tonemap.o
+ OBJS-$(CONFIG_TONEMAP_PROTOFLIX_FILTER)       += vf_tonemap_protoflix.o colorspace.o
++OBJS-$(CONFIG_TONEMAP_PROTOFLIX_CUDA_FILTER)  += vf_tonemap_protoflix_cuda.o vf_tonemap_protoflix_cuda.ptx.o \
++                                                cuda/load_helper.o colorspace.o
+ OBJS-$(CONFIG_TONEMAP_OPENCL_FILTER)         += vf_tonemap_opencl.o opencl.o \
+                                                 opencl/tonemap.o opencl/colorspace_common.o
+ OBJS-$(CONFIG_TONEMAP_VAAPI_FILTER)          += vf_tonemap_vaapi.o vaapi_vpp.o
+--- a/configure
++++ b/configure
+@@ -3577,6 +3577,8 @@
+ hwupload_cuda_filter_deps="ffnvcodec"
+ scale_cuda_filter_deps="ffnvcodec"
+ scale_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
++tonemap_protoflix_cuda_filter_deps="ffnvcodec"
++tonemap_protoflix_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ thumbnail_cuda_filter_deps="ffnvcodec"
+ thumbnail_cuda_filter_deps_any="cuda_nvcc cuda_llvm"
+ transpose_cuda_filter_deps="ffnvcodec"

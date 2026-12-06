@@ -1,0 +1,271 @@
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -167,7 +167,10 @@
+                 }
+                 di = t - quantized;
+                 curbits += q[j] != 0;
+-                qenergy += quantized*quantized;
++                /* ProtoFlix: the sum only when asked for (the band curves
++                 * do not: it was the longest chain of the loop) */
++                if (energy)
++                    qenergy += quantized*quantized;
+                 rd += di*di;
+             }
+             cost    += rd * lambda + curbits;
+--- a/libavcodec/aaccoder_nmr.h
++++ b/libavcodec/aaccoder_nmr.h
+@@ -263,73 +263,89 @@
+     return lam;
+ }
+ 
+-/* Build one coded band's (dist/threshold, bits) cost curve, candidates sf = lo + o*step
+- * for o in [0,maxn), stopping when the band would drop (cb <= 0). Returns the bit count. */
+-static int nmr_band_curve(AACEncContext *s, SingleChannelElement *sce, int w, int g,
+-                          int start, int lo, int step, int maxn, float invthr,
+-                          float maxval, float *nd_row, int *nb_row)
+-{
+-    int ncand = 0;
+-    for (int o = 0; o < maxn && lo + o*step <= SCALE_MAX_POS; o++) {
+-        int sf = lo + o*step, btot = 0, cb = find_min_book(maxval, sf);
+-        float dist = 0.0f;
++/* ProtoFlix: one band curve to compute, candidates sf = lo + o*step for o in
++ * [0,maxn), stopping when the band would drop (cb <= 0), into the band's rows
++ * nd and nb. (0026) The pow34 spectrum is the slot's own, so the curves of
++ * the two channels of a pair can be computed together; and the refining pass
++ * takes the candidates the coarse pass already computed (plo + q*pstep for q
++ * in [0,pn)) from the rows instead of computing them again: the same
++ * function of the same band, the same numbers. */
++typedef struct NMRCurveJob {
++    SingleChannelElement *sce;
++    const float *scoefs;
++    float *nd;
++    int *nb;
++    int w, g, start, lo, step, maxn, ncand;
++    int plo, pstep, pn;
++    float invthr, maxval, tnsg;
++} NMRCurveJob;
++
++static void nmr_curve_job(AACEncContext *s, NMRCurveJob *j)
++{
++    SingleChannelElement *sce = j->sce;
++    const int size = sce->ics.swb_sizes[j->g], glen = sce->ics.group_len[j->w];
++    float keep_nd[NMR_NCAND];
++    int keep_nb[NMR_NCAND], keep_o[NMR_NCAND];
++    int nk = 0, ki = 0, ncand = 0;
++
++    /* the coarse candidates on this grid, saved before the rows are rewritten */
++    for (int q = 0; q < j->pn; q++) {
++        int d = j->plo + q*j->pstep - j->lo;
++        if (d >= 0 && d % j->step == 0 && d / j->step < j->maxn) {
++            keep_o[nk]  = d / j->step;
++            keep_nd[nk] = j->nd[q];
++            keep_nb[nk] = j->nb[q];
++            nk++;
++        }
++    }
++    for (int o = 0; o < j->maxn && j->lo + o*j->step <= SCALE_MAX_POS; o++) {
++        int sf = j->lo + o*j->step, btot = 0, cb = find_min_book(j->maxval, sf);
++        float dist = 0.0f, v;
+         if (cb <= 0)
+             break;
+-        for (int w2 = 0; w2 < sce->ics.group_len[w]; w2++) {
++        while (ki < nk && keep_o[ki] < o)
++            ki++;
++        if (ki < nk && keep_o[ki] == o) {
++            j->nd[ncand] = keep_nd[ki];
++            j->nb[ncand] = keep_nb[ki];
++            ncand++;
++            continue;
++        }
++        for (int w2 = 0; w2 < glen; w2++) {
+             int bb;
+-            dist += quantize_band_cost_cached(s, w + w2, g, sce->coeffs + start + w2*128,
+-                                              s->scoefs + start + w2*128, sce->ics.swb_sizes[g],
+-                                              sf, cb, 1.0f, INFINITY, &bb, NULL, 0);
++            /* no energy asked: the cost-only path skips its sum */
++            dist += quantize_band_cost(s, sce->coeffs + j->start + w2*128,
++                                       j->scoefs + j->start + w2*128, size,
++                                       sf, cb, 1.0f, INFINITY, &bb, NULL);
+             btot += bb;
+         }
+-        nd_row[ncand] = (dist - btot) * invthr;
+-        nb_row[ncand] = btot;
++        v = (dist - btot) * j->invthr;
++        if (j->tnsg > 1.0f)
++            v *= j->tnsg;
++        j->nd[ncand] = v;
++        j->nb[ncand] = btot;
+         ncand++;
+     }
+-    return ncand;
+-}
+-
+-/* ProtoFlix: one band curve to compute, into rows dst of nd and nb. */
+-typedef struct NMRCurveJob {
+-    int w, g, start, lo, step, maxn, dst, ncand;
+-    float invthr, maxval, tnsg;
+-} NMRCurveJob;
+-
+-typedef struct NMRCurveWork {
+-    AACEncContext *s;
+-    SingleChannelElement *sce;
+-    float (*nd)[NMR_NCAND];
+-    int (*nb)[NMR_NCAND];
+-    NMRCurveJob *jobs;
+-} NMRCurveWork;
+-
+-static void nmr_curve_job(NMRCurveWork *wk, int i)
+-{
+-    NMRCurveJob *j = &wk->jobs[i];
+-    j->ncand = nmr_band_curve(wk->s, wk->sce, j->w, j->g, j->start, j->lo, j->step, j->maxn,
+-                              j->invthr, j->maxval, wk->nd[j->dst], wk->nb[j->dst]);
+-    if (j->tnsg > 1.0f)
+-        for (int o = 0; o < j->ncand; o++)
+-            wk->nd[j->dst][o] *= j->tnsg;
++    j->ncand = ncand;
+ }
+ 
+ int ff_aac_nmr_curve_worker(void *priv, int jobnr, int threadnr, int nb_jobs, int nb_threads)
+ {
+     AACEncContext *s = priv;
+-    nmr_curve_job(s->nmr_curve_work, jobnr);
++    nmr_curve_job(s, (NMRCurveJob *)s->nmr_curve_work + jobnr);
+     return 0;
+ }
+ 
+-/* Each job reads its own band and writes its own cache entries and rows:
++/* Each job reads its own band and writes its own rows:
+  * in any order, on any thread, the same curves. */
+-static void nmr_run_curves(AACEncContext *s, NMRCurveWork *wk, int n)
++static void nmr_run_curves(AACEncContext *s, NMRCurveJob *jobs, int n)
+ {
+     if (s->nmr_threads && n > 1) {
+-        s->nmr_curve_work = wk;
++        s->nmr_curve_work = jobs;
+         avpriv_slicethread_execute2(s->nmr_threads, n, 0);
+     } else {
+         for (int i = 0; i < n; i++)
+-            nmr_curve_job(wk, i);
++            nmr_curve_job(s, &jobs[i]);
+     }
+ }
+ 
+@@ -353,6 +369,7 @@
+ {
+     float (*nd)[NMR_NCAND] = s->nmr->nd[t->si];
+     int   (*nb)[NMR_NCAND] = s->nmr->nb[t->si];
++    float *scoefs = s->nmr->scoefs[t->si];
+     const int cstep = NMR_COARSE > 0 ? NMR_COARSE : NMR_STEP;
+     int allz = 0, cutoff = 1024, nbnd = 0;
+ 
+@@ -522,8 +539,8 @@
+         s->nmr->thr_prev_ok[t->cur_ch & 15] = 0;
+     }
+ 
+-    s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
+-    ff_quantize_band_cost_cache_init(s);
++    /* ProtoFlix: the slot's own pow34 spectrum, kept for the refining pass */
++    s->aacdsp.abs_pow34(scoefs, sce->coeffs, 1024);
+ 
+     /* TNS synthesis gain per band: the decoder re-amplifies residual-domain
+      * quantization noise by the whitening gain (shorts only). */
+@@ -555,7 +572,7 @@
+     for (int w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
+         int start = w*128;
+         for (int g = 0; g < sce->ics.num_swb; g++) {
+-            t->maxvals[w*16+g] = find_max_val(sce->ics.group_len[w], sce->ics.swb_sizes[g], s->scoefs + start);
++            t->maxvals[w*16+g] = find_max_val(sce->ics.group_len[w], sce->ics.swb_sizes[g], scoefs + start);
+             t->minsf[w*16+g]   = t->maxvals[w*16+g] > 0 ? coef2minsf(t->maxvals[w*16+g]) : 0;
+             start += sce->ics.swb_sizes[g];
+         }
+@@ -565,7 +582,6 @@
+      * (the lambda search runs on this cheap grid, PASS 2 refines the winner) */
+     {
+         NMRCurveJob jobs[128];
+-        NMRCurveWork wk = { s, sce, nd, nb, jobs };
+         for (int w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
+             int start = w*128;
+             for (int g = 0; g < sce->ics.num_swb; g++) {
+@@ -575,8 +591,10 @@
+                     /* ProtoFlix: nmr_band_curve's own first test, alone */
+                     int ncand = find_min_book(t->maxvals[w*16+g], lo) > 0;
+                     if (ncand)
+-                        jobs[nbnd] = (NMRCurveJob){ .w = w, .g = g, .start = start, .lo = lo,
+-                                                    .step = cstep, .maxn = NMR_NCAND, .dst = nbnd,
++                        jobs[nbnd] = (NMRCurveJob){ .sce = sce, .scoefs = scoefs,
++                                                    .nd = nd[nbnd], .nb = nb[nbnd],
++                                                    .w = w, .g = g, .start = start, .lo = lo,
++                                                    .step = cstep, .maxn = NMR_NCAND,
+                                                     .invthr = invthr, .maxval = t->maxvals[w*16+g],
+                                                     .tnsg = t->tnsg[w*16+g] };
+                     if (ncand == 0) {
+@@ -596,7 +614,7 @@
+                 start += sce->ics.swb_sizes[g];
+             }
+         }
+-        nmr_run_curves(s, &wk, nbnd);
++        nmr_run_curves(s, jobs, nbnd);
+         for (int b = 0; b < nbnd; b++)
+             t->bnc[b] = jobs[b].ncand;
+     }
+@@ -1003,30 +1021,38 @@
+     if (NMR_COARSE > 0) {
+         /* nmr_speed, 0 = slowest/best, higher = faster; see the option docs. */
+         int win = NMR_COARSE - av_clip(s->options.nmr_speed, 0, 4);
++        NMRCurveJob jobs[256];
++        int nj = 0;
+         for (int k = 0; k < nsl; k++) {
+             NMRSlot *t = sl[k];
+             float (*ndk)[NMR_NCAND] = s->nmr->nd[t->si];
+             int   (*nbk)[NMR_NCAND] = s->nmr->nb[t->si];
+             if (!t->nact)
+                 continue;
+-            /* the pow34 spectrum and the quantize cache are per-channel state */
+-            s->aacdsp.abs_pow34(s->scoefs, t->sce->coeffs, 1024);
+-            ff_quantize_band_cost_cache_init(s);
+-            NMRCurveJob jobs[128];
+-            NMRCurveWork wk = { s, t->sce, ndk, nbk, jobs };
++            /* ProtoFlix: the slot keeps its pow34 spectrum (nmr_setup_channel) */
+             for (int b = 0; b < t->nbnd; b++) {
+                 int center = t->blo[b] + t->chosen[b]*cstep;
+                 int flo    = av_clip(center - win, av_clip(t->minsf[t->bidx[b]], 0, SCALE_MAX_POS), SCALE_MAX_POS);
+                 int maxn   = FFMIN(NMR_NCAND, 2*win/NMR_STEP + 1);
+                 float invthr = 1.0f / FFMAX(t->thr[t->bidx[b]], 1e-9f);
+-                jobs[b] = (NMRCurveJob){ .w = t->bw[b], .g = t->bg[b], .start = t->bst[b], .lo = flo,
+-                                         .step = NMR_STEP, .maxn = maxn, .dst = b, .invthr = invthr,
+-                                         .maxval = t->maxvals[t->bidx[b]], .tnsg = t->tnsg[t->bidx[b]] };
++                jobs[nj++] = (NMRCurveJob){ .sce = t->sce, .scoefs = s->nmr->scoefs[t->si],
++                                            .nd = ndk[b], .nb = nbk[b],
++                                            .w = t->bw[b], .g = t->bg[b], .start = t->bst[b], .lo = flo,
++                                            .step = NMR_STEP, .maxn = maxn,
++                                            .plo = t->blo[b], .pstep = cstep, .pn = t->bnc[b],
++                                            .invthr = invthr,
++                                            .maxval = t->maxvals[t->bidx[b]], .tnsg = t->tnsg[t->bidx[b]] };
+             }
+-            nmr_run_curves(s, &wk, t->nbnd);
+-            for (int b = 0; b < t->nbnd; b++) {
+-                t->blo[b] = jobs[b].lo;
+-                t->bnc[b] = FFMAX(1, jobs[b].ncand);
++        }
++        nmr_run_curves(s, jobs, nj);
++        nj = 0;
++        for (int k = 0; k < nsl; k++) {
++            NMRSlot *t = sl[k];
++            if (!t->nact)
++                continue;
++            for (int b = 0; b < t->nbnd; b++, nj++) {
++                t->blo[b] = jobs[nj].lo;
++                t->bnc[b] = FFMAX(1, jobs[nj].ncand);
+             }
+         }
+         /* fine pass: narrow corridor around the coarse solve */
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -209,6 +209,7 @@
+ } NMRSlot;
+ 
+ typedef struct AACNMRCurves {
++    DECLARE_ALIGNED(32, float, scoefs)[2][1024]; ///< ProtoFlix: pow34 spectrum per pair slot
+     float nd[2][128][NMR_NCAND];                 ///< dist / threshold per candidate, per pair slot
+     int   nb[2][128][NMR_NCAND];                 ///< spectral bits per candidate, per pair slot
+     NMRSlot slot[2];                             ///< pair slots (solo solves use slot 0)

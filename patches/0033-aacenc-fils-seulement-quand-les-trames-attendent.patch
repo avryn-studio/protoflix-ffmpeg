@@ -1,0 +1,84 @@
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -1701,8 +1701,8 @@
+         s->psy.model->analyze_pre(&s->psy, start_ch + ch, sce->coeffs, &wi[ch]);
+ }
+ 
+-static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
+-                            const AVFrame *frame, int *got_packet_ptr)
++static int aac_encode_frame_main(AVCodecContext *avctx, AVPacket *avpkt,
++                                 const AVFrame *frame, int *got_packet_ptr)
+ {
+     AACEncContext *s = avctx->priv_data;
+     ChannelElement *cpe;
+@@ -2087,6 +2087,37 @@
+     return 0;
+ }
+ 
++/* ProtoFlix (0033): the threads only when frames are waiting. At playback
++ * pace (ffmpeg -readrate), the encoder waits for each frame: in a frame
++ * encoded on the threads, the helpers spin between the runs of jobs and are
++ * woken again at every frame, which cost twice the processor time of one
++ * thread for the same output (Pixel 6, 90 s of 5.1 at 1.5x: 42.1 s against
++ * 19.6 s). A frame is encoded on the threads when the last
++ * AAC_POOL_WAITING_RUN frames were all given less than AAC_POOL_IDLE_US
++ * after the previous one was done, i.e. they were queued up; otherwise in
++ * line, and the helpers go to sleep. Which thread computes a job changes
++ * nothing in the result: the output is the same either way. */
++#define AAC_POOL_IDLE_US     1000
++#define AAC_POOL_WAITING_RUN 3
++
++static int aac_encode_frame(AVCodecContext *avctx, AVPacket *avpkt,
++                            const AVFrame *frame, int *got_packet_ptr)
++{
++    AACEncContext *s = avctx->priv_data;
++    int ret;
++
++    if (!s->nmr_pool_own)
++        return aac_encode_frame_main(avctx, avpkt, frame, got_packet_ptr);
++    if (s->nmr_pool_last && av_gettime_relative() - s->nmr_pool_last < AAC_POOL_IDLE_US)
++        s->nmr_pool_waiting = FFMIN(s->nmr_pool_waiting + 1, AAC_POOL_WAITING_RUN);
++    else
++        s->nmr_pool_waiting = 0;
++    s->nmr_pool = s->nmr_pool_waiting >= AAC_POOL_WAITING_RUN ? s->nmr_pool_own : NULL;
++    ret = aac_encode_frame_main(avctx, avpkt, frame, got_packet_ptr);
++    s->nmr_pool_last = av_gettime_relative();
++    return ret;
++}
++
+ static av_cold int aac_encode_end(AVCodecContext *avctx)
+ {
+     AACEncContext *s = avctx->priv_data;
+@@ -2113,7 +2144,8 @@
+     av_freep(&s->cpe);
+     av_freep(&s->fdsp);
+     av_freep(&s->nmr);
+-    aac_pool_free(&s->nmr_pool);
++    aac_pool_free(&s->nmr_pool_own);
++    s->nmr_pool = NULL;
+     ff_af_queue_close(&s->afq);
+     return 0;
+ }
+@@ -2164,8 +2196,8 @@
+                     fn1024 != s->mdct1024_fn || fn128 != s->mdct128_fn)
+                     nt = 1;
+             }
+-            if (nt > 1 && aac_pool_init(&s->nmr_pool, nt) < 0)
+-                s->nmr_pool = NULL; /* one thread then */
++            if (nt > 1 && aac_pool_init(&s->nmr_pool_own, nt) < 0)
++                s->nmr_pool_own = NULL; /* one thread then */
+         }
+         if (!s->nmr)
+             return AVERROR(ENOMEM);
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -334,6 +334,9 @@
+     uint16_t quantize_band_cost_cache_generation;
+     AACQuantizeBandCostCacheEntry quantize_band_cost_cache[256][128]; ///< memoization area for quantize_band_cost
+     AACPool *nmr_pool;                            ///< ProtoFlix: band curves on several threads (NULL: one)
++    AACPool *nmr_pool_own;                        ///< ProtoFlix (0033): the threads; nmr_pool is them, or NULL for a frame in line
++    int64_t  nmr_pool_last;                       ///< ProtoFlix (0033): when the previous frame was done (0: none yet)
++    int      nmr_pool_waiting;                    ///< ProtoFlix (0033): frames in a row that were already waiting
+     void *nmr_curve_work;                         ///< ProtoFlix: the curves those threads compute
+ 
+     AACEncDSPContext aacdsp;

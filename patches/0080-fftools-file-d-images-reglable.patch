@@ -1,0 +1,50 @@
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -1779,6 +1779,9 @@ const OptionDef options[] = {
+     { "stats",               OPT_TYPE_BOOL, 0,
+         { &print_stats },
+         "print progress report during encoding", },
++    { "frame_queue_size",    OPT_TYPE_INT, OPT_EXPERT,
++        { &frame_queue_size },
++        "frames queued between a decoder, its filters and its encoder (1 or 2; 0: 2)", "n" },
+     { "stats_period",        OPT_TYPE_FUNC, OPT_FUNC_ARG | OPT_EXPERT,
+         { .func_arg = opt_stats_period },
+         "set the period at which ffmpeg updates stats and -progress output", "time" },
+--- a/fftools/ffmpeg_sched.c
++++ b/fftools/ffmpeg_sched.c
+@@ -369,13 +369,17 @@ static void waiter_uninit(SchWaiter *w)
+     pthread_cond_destroy(&w->cond);
+ }
+ 
++int frame_queue_size;
++
+ static int queue_alloc(ThreadQueue **ptq, unsigned nb_streams, unsigned queue_size,
+                        enum QueueType type)
+ {
+     ThreadQueue *tq;
+ 
+     if (queue_size <= 0) {
+-        if (type == QUEUE_FRAMES)
++        if (type == QUEUE_FRAMES && frame_queue_size > 0)
++            queue_size = FFMIN(frame_queue_size, DEFAULT_FRAME_THREAD_QUEUE_SIZE);
++        else if (type == QUEUE_FRAMES)
+             queue_size = DEFAULT_FRAME_THREAD_QUEUE_SIZE;
+         else
+             queue_size = DEFAULT_PACKET_THREAD_QUEUE_SIZE;
+--- a/fftools/ffmpeg_sched.h
++++ b/fftools/ffmpeg_sched.h
+@@ -261,6 +261,14 @@ int sch_add_mux(Scheduler *sch, SchThreadFunc func, int (*init)(void *),
+  */
+ #define DEFAULT_FRAME_THREAD_QUEUE_SIZE 2
+ 
++/**
++ * ProtoFlix: the frames a decoder may hand ahead to its filtergraph, and a
++ * filtergraph to its encoder (-frame_queue_size, 1 or 2; 0: the default).
++ * Each queued frame of a hardware decoder holds a surface: a 4K P010 one is
++ * 19 to 25 MB of the card's memory.
++ */
++extern int frame_queue_size;
++
+ /**
+  * Add a muxed stream for a previously added muxer.
+  *

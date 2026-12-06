@@ -1,0 +1,539 @@
+ProtoFlix (2026-12-04): fixes FFmpeg published after 9.1 (2026-11-20), in
+9.0.3 (2026-11-28), 8.1.4 (2026-11-30) or on release/9.1 for a 9.1.1 not yet
+out, that touch components we build (components.sh). Library code only; the
+FATE tests of each commit are left out. Drop this patch when moving to 9.1.1:
+compare its list with that release's first. See engine/ffmpeg/README.md,
+"Correctifs d'amont postérieurs à 9.1".
+
+From 4a598d84518754a11393add365772542dd5036c2 Mon Sep 17 00:00:00 2001
+From: ohah <bookyoon173@gmail.com>
+Date: Mon, 26 Oct 2026 10:05:43 +0000
+Subject: [PATCH] avcodec/hevc: initialize inverse quantization tables through
+ QP 75
+
+rem6 and div6 each have room for 76 entries but only initialize the
+first 74. The remaining entries are implicitly zero, so QP 74 and 75
+use an inverse quantization scale of 40 instead of 51 << 12 and
+57 << 12, respectively.
+
+These indices are valid for 12-bit HEVC, where the bit-depth offset is
+24. Append the missing remainder and quotient entries so high-QP
+12-bit residuals use the scaling specified in H.265 section 8.6.3.
+
+Synthetic 12-bit 4:4:4 inputs exercising each index differ from x265's
+reconstruction in 16377 and 16379 samples before this change. Both
+outputs match the encoder reconstruction exactly after the fix.
+
+Signed-off-by: ohah <16170776+ohah@users.noreply.github.com>
+(cherry picked from commit c11f95d1878dc35c5618326c83c0c70090eb9713)
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+---
+ libavcodec/hevc/cabac.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/hevc/cabac.c b/libavcodec/hevc/cabac.c
+index f6bde3028..59c99c514 100644
+--- a/libavcodec/hevc/cabac.c
++++ b/libavcodec/hevc/cabac.c
+@@ -1031,14 +1031,14 @@ void ff_hevc_hls_residual_coding(HEVCLocalContext *lc, const HEVCPPS *pps,
+             0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2,
+             3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5,
+             0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3,
+-            4, 5, 0, 1, 2, 3, 4, 5, 0, 1
++            4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3
+         };
+ 
+         static const uint8_t div6[51 + 4 * 6 + 1] = {
+             0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 3,  3,  3,
+             3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6,  6,  6,
+             7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10,
+-            10, 10, 11, 11, 11, 11, 11, 11, 12, 12
++            10, 10, 11, 11, 11, 11, 11, 11, 12, 12, 12, 12
+         };
+         int qp_y = lc->qp_y;
+ 
+-- 
+2.55.0.windows.5
+
+From 4c722e0a3321f3f43e6a4d8ef9d54b955071ed44 Mon Sep 17 00:00:00 2001
+From: Michael Niedermayer <michael@niedermayer.cc>
+Date: Sat, 31 Oct 2026 11:42:31 +0000
+Subject: [PATCH] avcodec/v210dec: keep SIMD stores within the decoded row
+
+The AVX512ICL unpacker consumes 24 pixels per iteration and stores 32
+luma and 16 samples of each chroma plane. Rounding the accelerated span
+to 12 pixels and reserving 12 pixels can therefore overwrite the next
+row, or the next plane and allocation end for strideless input.
+
+Use whole 24-pixel iterations and reserve at least eight luma samples
+for the overstores. Skip the unpacker for an empty span, since the SIMD
+loops execute at least once. The scalar tail replaces all extra stores.
+
+Add a generated strideless round-trip FATE test which fails with the
+AVX512ICL decoder before this change and matches the C decoder afterward.
+Convert explicitly between the test source's little-endian samples and the
+codec's native-endian format so the same reference works on big-endian
+targets with automatic filter conversion disabled.
+
+Fixes: 6af453ca389c56cb113876628cb173577faa9464
+Reported-by: Dmytro Sinitsyn (Davis)
+Suggested-by: Dmytro Sinitsyn (Davis)
+Assisted-by: Fairy
+(cherry picked from commit 5d04db5c507992cd269ece31bc5f28f5cf31cb78)
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+---
+ libavcodec/v210dec.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/v210dec.c b/libavcodec/v210dec.c
+index 63337941f..6cfb7349d 100644
+--- a/libavcodec/v210dec.c
++++ b/libavcodec/v210dec.c
+@@ -61,9 +61,12 @@ static void decode_row(const uint32_t *src, uint16_t *y, uint16_t *u, uint16_t *
+                        void (*unpack_frame)(const uint32_t *src, uint16_t *y, uint16_t *u, uint16_t *v, int width))
+ {
+     uint32_t val;
+-    int w = (FFMAX(0, width - 12) / 12) * 12;
++    /* The widest unpacker processes 24 pixels and writes 8 extra luma
++     * samples (4 chroma samples). Leave room for those stores within the row. */
++    int w = (FFMAX(0, width - 8) / 24) * 24;
+ 
+-    unpack_frame(src, y, u, v, w);
++    if (w)
++        unpack_frame(src, y, u, v, w);
+ 
+     y += w;
+     u += w >> 1;
+-- 
+2.55.0.windows.5
+
+From 94110fbc39a85f442530fc73d5c9b906d2551244 Mon Sep 17 00:00:00 2001
+From: Martin Mirchev <mmirchev@comp.nus.edu.sg>
+Date: Tue, 27 Oct 2026 11:49:49 +0800
+Subject: [PATCH] avformat/oggparsevorbis: fix chained streams with headers
+ over 64 KiB
+
+When a chained Vorbis stream starts, its three header packets are
+packed into new extradata with 16-bit size prefixes. A header larger
+than 65535 bytes, typically a comment header with embedded cover art,
+gets its size truncated, so the Vorbis parser cannot be reinitialized
+and demuxing fails with "Failed to re-initialize Vorbis parser". The
+audio of the new chained stream and everything after it is lost.
+
+Use Xiph lacing instead, as vorbis_header() already does for the
+initial extradata.
+
+Signed-off-by: Martin Mirchev <mmirchev@comp.nus.edu.sg>
+---
+ libavformat/oggparsevorbis.c | 29 ++++++++++++++++++++---------
+ 1 file changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/libavformat/oggparsevorbis.c b/libavformat/oggparsevorbis.c
+index 3ad72cd69..18160ec3d 100644
+--- a/libavformat/oggparsevorbis.c
++++ b/libavformat/oggparsevorbis.c
+@@ -463,7 +463,6 @@ static int vorbis_packet(AVFormatContext *s, int idx)
+     int duration, flags = 0;
+     int bos, skip_packet = 0;
+     int ret, new_extradata_size;
+-    PutByteContext pb;
+ 
+     if (os->psize == 0)
+         return AVERROR_INVALIDDATA;
+@@ -609,20 +608,32 @@ static int vorbis_packet(AVFormatContext *s, int idx)
+     /* All three headers for the new chained stream have been collected;
+      * pack them into new extradata to be attached to the next data packet. */
+     if (priv->header && priv->comment && priv->setup) {
+-        new_extradata_size = priv->header_size + priv->comment_size + priv->setup_size + 6;
++        uint64_t total_size = (uint64_t)priv->header_size + priv->comment_size +
++                              priv->setup_size;
++        uint8_t *p;
++
++        /* Use Xiph lacing like vorbis_header() does: 16-bit sizes cannot
++         * describe headers larger than 64 KiB, e.g. a comment header with
++         * embedded cover art. */
++        if (total_size + total_size / 255 + 3 > INT_MAX)
++            return AVERROR_INVALIDDATA;
++        new_extradata_size = 1 + priv->header_size / 255 + 1 +
++                             priv->comment_size / 255 + 1 + total_size;
+ 
+         ret = av_reallocp(&os->new_extradata, new_extradata_size);
+         if (ret < 0)
+             return ret;
+ 
+         os->new_extradata_size = new_extradata_size;
+-        bytestream2_init_writer(&pb, os->new_extradata, new_extradata_size);
+-        bytestream2_put_be16(&pb, priv->header_size);
+-        bytestream2_put_buffer(&pb, priv->header, priv->header_size);
+-        bytestream2_put_be16(&pb, priv->comment_size);
+-        bytestream2_put_buffer(&pb, priv->comment, priv->comment_size);
+-        bytestream2_put_be16(&pb, priv->setup_size);
+-        bytestream2_put_buffer(&pb, priv->setup, priv->setup_size);
++        p     = os->new_extradata;
++        *p++  = 2;
++        p    += av_xiphlacing(p, priv->header_size);
++        p    += av_xiphlacing(p, priv->comment_size);
++        memcpy(p, priv->header, priv->header_size);
++        p    += priv->header_size;
++        memcpy(p, priv->comment, priv->comment_size);
++        p    += priv->comment_size;
++        memcpy(p, priv->setup, priv->setup_size);
+ 
+         av_freep(&priv->header);
+         priv->header_size = 0;
+-- 
+2.55.0.windows.5
+
+From 83585030b6218ef4e40859cf8f7aca07ed80eb66 Mon Sep 17 00:00:00 2001
+From: Rainbaby <r@bgr.jp>
+Date: Sat, 5 Sep 2026 16:00:55 +0900
+Subject: [PATCH] avcodec/cavsdec: check decode_pic() return value
+
+A picture that failed to decode, whether from an invalid header, a
+missing reference, a refused feature or truncated data, was reported
+as consumed with no frame and no error. The error now reaches the
+caller.
+
+Signed-off-by: Rainbaby <r@bgr.jp>
+(cherry picked from commit 72833c7fba27a9665392a908dc96526feb613538)
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+---
+ libavcodec/cavsdec.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/libavcodec/cavsdec.c b/libavcodec/cavsdec.c
+index d866924db..9810b9acd 100644
+--- a/libavcodec/cavsdec.c
++++ b/libavcodec/cavsdec.c
+@@ -1316,8 +1316,9 @@ static int cavs_decode_frame(AVCodecContext *avctx, AVFrame *rframe,
+             if (!h->got_keyframe)
+                 break;
+             h->stc = stc;
+-            if (decode_pic(h))
+-                break;
++            ret = decode_pic(h);
++            if (ret < 0)
++                return ret;
+             *got_frame = 1;
+             if (h->cur.f->pict_type != AV_PICTURE_TYPE_B) {
+                 if (h->DPB[!h->low_delay].f->data[0]) {
+-- 
+2.55.0.windows.5
+
+From aea6256fd220f13515e3283ef65c3a870a60d7e6 Mon Sep 17 00:00:00 2001
+From: Rainbaby <r@bgr.jp>
+Date: Fri, 28 Aug 2026 16:18:07 +0900
+Subject: [PATCH] avcodec/cavsdec: clear the residual after a failed dequant
+
+dequant() writes each coefficient as it goes and only then rejects a
+position past the end, so a failed block left its coefficients in
+h->block for the next block to add through the inverse transform.
+
+Signed-off-by: Rainbaby <r@bgr.jp>
+(cherry picked from commit e3f2e92f14449ea500462a4acf35da7ab5ca7511)
+Signed-off-by: Michael Niedermayer <michael@niedermayer.cc>
+---
+ libavcodec/cavsdec.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/libavcodec/cavsdec.c b/libavcodec/cavsdec.c
+index 9810b9acd..8a106ac66 100644
+--- a/libavcodec/cavsdec.c
++++ b/libavcodec/cavsdec.c
+@@ -587,12 +587,13 @@ static int decode_residual_block(AVSContext *h, GetBitContext *gb,
+         level_buf[i] = level;
+         run_buf[i]   = run;
+     }
+-    if ((ret = dequant(h, level_buf, run_buf, block, dequant_mul[qp],
+-                      dequant_shift[qp], i)) < 0)
+-        return ret;
+-    h->cdsp.cavs_idct8_add(dst, block, stride);
++    ret = dequant(h, level_buf, run_buf, block, dequant_mul[qp],
++                  dequant_shift[qp], i);
++    if (ret >= 0)
++        h->cdsp.cavs_idct8_add(dst, block, stride);
++    /* dequant() can write before it fails, so always clear the block */
+     h->bdsp.clear_block(block);
+-    return 0;
++    return ret;
+ }
+ 
+ 
+-- 
+2.55.0.windows.5
+
+From b2efecda3dee39d2c66c6600ee2852961a103761 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Sat, 21 Nov 2026 15:55:40 -0800
+Subject: [PATCH] avformat/cafdec: reject out of range priming and remainder
+ frames
+
+Both are SInt32; larger values made initial_padding negative.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit 359c82515228774eb683dffce9d623b6b4a2fa53)
+---
+ libavformat/cafdec.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index fae4d7db5..ed86c0924 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -277,7 +277,9 @@ static int read_pakt_chunk(AVFormatContext *s, int64_t size)
+     st->nb_frames  = avio_rb64(pb); /* valid frames */
+     priming        = avio_rb32(pb); /* priming frames */
+     caf->remainder = avio_rb32(pb); /* remainder frames */
+-    if (st->nb_frames < 0 || INT64_MAX - priming - caf->remainder < st->nb_frames)
++    /* both are SInt32 */
++    if (priming > INT32_MAX || caf->remainder > INT32_MAX ||
++        st->nb_frames < 0 || INT64_MAX - priming - caf->remainder < st->nb_frames)
+         return AVERROR_INVALIDDATA;
+ 
+     caf->frame_cnt = -(int64_t)priming;
+-- 
+2.55.0.windows.5
+
+From 88863b6f2c0482ba891220f68980e491d7524679 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Mon, 16 Nov 2026 14:56:52 -0800
+Subject: [PATCH] avformat/cafdec: fix CBR packet tables before the data chunk
+
+Apple writes them with no packet count for IMA4 and iLBC;
+derive it from the frame counts instead of the unread data size.
+
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit ce821f18861190d42f31dca48d3d4487b54062bc)
+---
+ libavformat/cafdec.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index ed86c0924..8f9c14b19 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -294,7 +294,14 @@ static int read_pakt_chunk(AVFormatContext *s, int64_t size)
+         if (!num_packets) {
+             if (caf->data_size < 0)
+                 return AVERROR_INVALIDDATA;
+-            num_packets = caf->data_size / caf->bytes_per_packet;
++            if (caf->data_size)
++                num_packets = caf->data_size / caf->bytes_per_packet;
++            else /* no data chunk yet */
++                num_packets = st->nb_frames / caf->frames_per_packet +
++                              !!(st->nb_frames % caf->frames_per_packet);
++            if (num_packets > INT64_MAX / FFMAX(caf->bytes_per_packet,
++                                                caf->frames_per_packet))
++                return AVERROR_INVALIDDATA;
+         }
+         st->duration = caf->frames_per_packet * num_packets - priming;
+         pos          = caf-> bytes_per_packet * num_packets;
+-- 
+2.55.0.windows.5
+
+From d2bd70bca342bb9cbfd71abf78eb31eadd0a1519 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Sat, 21 Nov 2026 11:34:07 -0800
+Subject: [PATCH] avformat/cafdec: skip chunks before data on non-seekable
+ input
+
+Otherwise the rest of a free or partly read chunk is parsed as the
+next chunk header on pipes.
+
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit dd86debdbcec9ec057304c845859771bd6a10c8c)
+---
+ libavformat/cafdec.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/libavformat/cafdec.c b/libavformat/cafdec.c
+index 8f9c14b19..9bf98d0c8 100644
+--- a/libavformat/cafdec.c
++++ b/libavformat/cafdec.c
+@@ -440,7 +440,9 @@ static int read_header(AVFormatContext *s)
+             break;
+         }
+ 
+-        if (size > 0 && (pb->seekable & AVIO_SEEKABLE_NORMAL)) {
++        /* skip the rest of the chunk, without skipping data on pipes */
++        if (size > 0 && (tag != MKBETAG('d','a','t','a') ||
++                         (pb->seekable & AVIO_SEEKABLE_NORMAL))) {
+             if (pos > INT64_MAX - size)
+                 return AVERROR_INVALIDDATA;
+             avio_seek(pb, pos + size, SEEK_SET);
+-- 
+2.55.0.windows.5
+
+From b19b76de5528db185d0887a931957afbb16d3194 Mon Sep 17 00:00:00 2001
+From: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+Date: Thu, 12 Nov 2026 13:47:45 -0800
+Subject: [PATCH] avcodec/libx265: set has_b_frames
+
+The wrapper never reported the encoder's reorder delay, unlike libx264.
+Export it from the parameters the encoder actually uses, since
+x265_encoder_open() may change bframes and b-pyramid (all-intra,
+intra refresh, MCSTF, temporal layers).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Baptiste Coudurier <baptiste.coudurier@gmail.com>
+(cherry picked from commit 695768baedfef8eab6e75129750ecec9fd1c6728)
+---
+ libavcodec/libx265.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/libavcodec/libx265.c b/libavcodec/libx265.c
+index 0ec4f87f5..a6738aaa9 100644
+--- a/libavcodec/libx265.c
++++ b/libavcodec/libx265.c
+@@ -608,6 +608,11 @@ static av_cold int libx265_encode_init(AVCodecContext *avctx)
+         return AVERROR_INVALIDDATA;
+     }
+ 
++    /* x265 may adjust the B-frame settings when opening the encoder */
++    ctx->api->encoder_parameters(ctx->encoder, ctx->params);
++    avctx->has_b_frames = ctx->params->bframes ?
++                          ctx->params->bBPyramid ? 2 : 1 : 0;
++
+     if (avctx->flags & AV_CODEC_FLAG_GLOBAL_HEADER) {
+         x265_nal *nal;
+         int nnal;
+-- 
+2.55.0.windows.5
+
+From 19aaa5e6f07dcb73cd8befff13cdf5a6eb85b8f1 Mon Sep 17 00:00:00 2001
+From: Jun Zhao <barryjzhao@tencent.com>
+Date: Sat, 21 Nov 2026 10:29:11 +0800
+Subject: [PATCH] avformat/http: treat unknown-length clean EOF as EOF, not EIO
+
+A reply with Transfer-Encoding: chunked and no Content-Length leaves
+filesize == UINT64_MAX, so the length comparisons added by 62006041cc
+("don't return EOF unless we actually read all bytes") are always true.
+Once the terminating chunk closes the connection, the next read hits
+`!s->hd` and returns AVERROR(EIO) instead of EOF, even though the whole
+body was delivered. dashdec.c's parse_manifest() then fails with
+"Unable to read to manifest". On release/9.1 the auto keep-alive default
+(-1) hides it, but multiple_requests=0 still fails.
+
+Guard the three length comparisons on != UINT64_MAX so a clean close of
+an unknown-length resource is EOF while a declared-length truncation
+still returns EIO. Retain the chunked-framing completeness checks (short
+chunk body, missing terminating 0 chunk, and missing final CRLF/trailers
+even with multiple_requests=0 stay EIO) and the failed-reopen handling
+in http_read_stream() (preserve reopen errors, map headerless EOF to EIO,
+and continue the bounded retry loop instead of reading the restored
+connection). Keep this branch's existing header-reading order and HEAD
+behavior unchanged.
+
+Fixes: https://code.ffmpeg.org/FFmpeg/FFmpeg/issues/26199
+(cherry picked from commit 6865eb18f88e884732aec2100282ea7c61c3a6cb)
+Signed-off-by: Jun Zhao <barryjzhao@tencent.com>
+---
+ libavformat/http.c | 53 +++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 04ed99207..9c0541fd5 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -1839,8 +1839,14 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+             int err;
+ 
+             do {
+-                if ((err = http_get_line(s, line, sizeof(line))) < 0)
++                if ((err = http_get_line(s, line, sizeof(line))) < 0) {
++                    /* The peer closed before the next chunk header. That
++                     * includes a missing terminating 0 chunk, so a clean
++                     * TCP close is not a complete chunked message. */
++                    if (err == AVERROR_EOF)
++                        return AVERROR(EIO);
+                     return err;
++                }
+             } while (!*line);    /* skip CR LF from last chunk */
+ 
+             s->chunksize = strtoull(line, NULL, 16);
+@@ -1853,11 +1859,11 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+                 /* a partial reply that ends at its range end is continued */
+                 int more = s->range_end && s->off == s->range_end &&
+                            s->range_end < requested_end(s);
++                do {
++                    if ((err = http_get_line(s, line, sizeof(line))) < 0)
++                        return err == AVERROR_EOF ? AVERROR(EIO) : err;
++                } while (*line);
+                 if (s->multiple_requests) {
+-                    do {
+-                        if ((err = http_get_line(s, line, sizeof(line))) < 0)
+-                            return err;
+-                    } while (*line);
+                     s->chunkend = !more;
+                 } else {
+                     av_log(h, AV_LOG_DEBUG, "Last chunk received, closing conn\n");
+@@ -1889,8 +1895,18 @@ static int http_buf_read(URLContext *h, uint8_t *buf, int size)
+         if (s->off == target_end && target_end < file_end)
+             return AVERROR(EAGAIN); /* reached end of content range */
+         len = ffurl_read(s->hd, buf, size);
++        /* A chunk body that stops short of its declared size is not a
++         * clean end, even when the resource length is unknown. */
++        if (s->chunksize != UINT64_MAX && s->chunksize > 0 &&
++            (!len || len == AVERROR_EOF)) {
++            av_log(h, AV_LOG_ERROR,
++                   "Chunked encoding ended %"PRIu64" bytes early\n",
++                   s->chunksize);
++            return AVERROR(EIO);
++        }
+         if ((!len || len == AVERROR_EOF) &&
+-            (!s->willclose || s->chunksize == UINT64_MAX) && s->off < target_end) {
++            (!s->willclose || s->chunksize == UINT64_MAX) &&
++            target_end != UINT64_MAX && s->off < target_end) {
+             av_log(h, AV_LOG_ERROR,
+                    "Stream ends prematurely at %"PRIu64", should be %"PRIu64"\n",
+                    s->off, target_end
+@@ -1970,8 +1986,11 @@ static int http_read_stream(URLContext *h, uint8_t *buf, int size)
+     if (s->end_of_resource)
+         return AVERROR_EOF;
+ 
+-    if (!s->hd)
+-        return s->off < requested_end(s) ? AVERROR(EIO) : AVERROR_EOF;
++    if (!s->hd) {
++        uint64_t file_end = requested_end(s);
++        return file_end != UINT64_MAX && s->off < file_end
++               ? AVERROR(EIO) : AVERROR_EOF;
++    }
+ 
+     if (s->end_chunked_post && !s->end_header) {
+         err = http_read_header(h);
+@@ -1989,7 +2008,11 @@ retry:
+     while (read_ret < 0) {
+         uint64_t target = h->is_streamed ? 0 : s->off;
+         uint64_t file_end = requested_end(s);
+-        bool is_premature = file_end > 0 && s->off < file_end;
++        /* Unknown length: a clean close is EOF. A transport error still
++         * means bytes are missing, so reconnect can recover them. */
++        bool is_premature = file_end > 0 && s->off < file_end &&
++                            (file_end != UINT64_MAX ||
++                             read_ret != AVERROR_EOF);
+ 
+         if (read_ret == AVERROR_EXIT)
+             break;
+@@ -2033,7 +2056,17 @@ retry:
+         reconnect_delay = 1 + 2*reconnect_delay;
+         conn_attempts++;
+         seek_ret = http_seek_internal(h, target, SEEK_SET, 1);
+-        if (seek_ret >= 0 && seek_ret != target) {
++        /* A failed reopen restored the old connection. Keep the reopen error
++         * instead of reading old_hd (which would turn e.g. HTTP 503 into EOF),
++         * and map a headerless EOF to EIO so unknown-length streams still
++         * spend the remaining retry budget. */
++        if (seek_ret < 0) {
++            if (seek_ret == AVERROR_EXIT || seek_ret == AVERROR(EAGAIN))
++                return (int)seek_ret;
++            read_ret = seek_ret == AVERROR_EOF ? AVERROR(EIO) : (int)seek_ret;
++            continue;
++        }
++        if (seek_ret != target) {
+             ffurl_closep(&s->hd);
+             av_log(h, AV_LOG_ERROR, "Failed to reconnect at %"PRIu64".\n", target);
+             return read_ret;
+-- 
+2.55.0.windows.5
+

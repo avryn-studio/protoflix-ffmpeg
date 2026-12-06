@@ -1,0 +1,96 @@
+From d39a55d1e6f8486e5bd670d1afe604a58d1dc55b Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Wed, 7 Oct 2026 13:25:57 +0000
+Subject: [PATCH 3/6] =?UTF-8?q?avcodec/v4l2m2m:=20encodeurs,=20paquets=20r?=
+ =?UTF-8?q?ecopi=C3=A9s=20et=20tampons=20rendus=20aussit=C3=B4t?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Les paquets des encodeurs v4l2m2m pointaient dans les tampons CAPTURE
+mmap ; le tampon ne revenait au pilote qu'à la libération du paquet par
+le multiplexeur. Pendant la vidange, v4l2_dequeue_v4l2buf() déclare la
+fin du flux dès qu'aucun tampon CAPTURE n'est chez le pilote : avec le
+MFC du Pixel 6, plus rapide que le multiplexeur, 2 essais sur 3 perdaient
+les 13 dernières images avec 4 tampons (défaut de ffmpeg).
+
+Le paquet est maintenant recopié (quelques dizaines de Kio) et le tampon
+remis en file aussitôt. La taille utile tient compte de data_offset
+(bytesused l'inclut, d'après l'API V4L2). Défaut de num_capture_buffers
+porté de 4 à 8 pour garder le pilote alimenté.
+---
+ libavcodec/v4l2_buffers.c | 38 ++++++++++++++++++++++++++++++++------
+ libavcodec/v4l2_m2m_enc.c |  2 +-
+ 2 files changed, 33 insertions(+), 7 deletions(-)
+
+diff --git a/libavcodec/v4l2_buffers.c b/libavcodec/v4l2_buffers.c
+index 9106888c..be09324c 100644
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -519,13 +519,29 @@ int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
+ {
+     int ret;
+ 
++    unsigned int size, offset;
++
+     av_packet_unref(pkt);
+-    ret = v4l2_buf_to_bufref(avbuf, 0, &pkt->buf);
+-    if (ret)
+-        return ret;
+ 
+-    pkt->size = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
+-    pkt->data = pkt->buf->data;
++    /* Paquet recopié, tampon CAPTURE rendu aussitôt au pilote. Sans cela,
++     * le paquet garde le tampon mmap tant que le multiplexeur ne l'a pas
++     * libéré ; quand tous les tampons sont côté utilisateur pendant la
++     * vidange, v4l2_dequeue_v4l2buf() conclut à la fin du flux et les
++     * dernières images sont perdues (« All capture buffers returned to
++     * userspace »). Un paquet compressé est petit : la copie ne coûte
++     * presque rien. */
++    size   = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].bytesused : avbuf->buf.bytesused;
++    offset = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ? avbuf->buf.m.planes[0].data_offset : 0;
++    if (offset > size || size > avbuf->plane_info[0].length) {
++        ret = AVERROR(EINVAL);
++        goto rendre;
++    }
++    size -= offset;
++
++    ret = av_new_packet(pkt, size);
++    if (ret < 0)
++        goto rendre;
++    memcpy(pkt->data, (uint8_t *)avbuf->plane_info[0].mm_addr + offset, size);
+ 
+     if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
+         pkt->flags |= AV_PKT_FLAG_KEY;
+@@ -537,7 +553,17 @@ int ff_v4l2_buffer_buf_to_avpkt(AVPacket *pkt, V4L2Buffer *avbuf)
+ 
+     pkt->dts = pkt->pts = v4l2_get_pts(avbuf);
+ 
+-    return 0;
++rendre:
++    /* rendre le tampon au pilote (après la lecture de ses champs), même
++     * sans paquet : sinon la file le perdrait pour de bon */
++    if (avbuf->context->streamon && !avbuf->context->done) {
++        int err = ff_v4l2_buffer_enqueue(avbuf);
++        if (err < 0)
++            av_log(logger(avbuf), AV_LOG_DEBUG, "%s: requeue failed (%s)\n",
++                   avbuf->context->name, av_err2str(err));
++    }
++
++    return ret;
+ }
+ 
+ int ff_v4l2_buffer_avpkt_to_buf(const AVPacket *pkt, V4L2Buffer *out)
+diff --git a/libavcodec/v4l2_m2m_enc.c b/libavcodec/v4l2_m2m_enc.c
+index 93703ccc..d60a3430 100644
+--- a/libavcodec/v4l2_m2m_enc.c
++++ b/libavcodec/v4l2_m2m_enc.c
+@@ -392,7 +392,7 @@ static av_cold int v4l2_encode_close(AVCodecContext *avctx)
+ #define V4L_M2M_CAPTURE_OPTS \
+     V4L_M2M_DEFAULT_OPTS,\
+     { "num_capture_buffers", "Number of buffers in the capture context", \
+-        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 4 }, 4, INT_MAX, FLAGS }
++        OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 8 }, 4, INT_MAX, FLAGS }
+ 
+ static const AVOption mpeg4_options[] = {
+     V4L_M2M_CAPTURE_OPTS,

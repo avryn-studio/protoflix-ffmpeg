@@ -1,0 +1,865 @@
+From 61552145a4acdc43a943610707d889d71ecd61e1 Mon Sep 17 00:00:00 2001
+From: AVRYN <hello@avryn.studio>
+Date: Sun, 11 Oct 2026 14:00:00 +0200
+Subject: [PATCH] avfilter/vf_scale_g2d: HDR10 -> SDR par le bloc HDR du G2D
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Le G2D du gs101 a, par couche, le bloc « LSI HDR » de Samsung (mêmes
+registres que le HDR des DPP de l'affichage, cal_9845/regs-hdr.h, GPL) :
+EOTF 129 points, matrice de gamut 3×3, gain de tons 33 points, OETF 33
+points. Fonctionnement relevé sur le téléphone (Pixel Server,
+docs/portage/g2d.md § 12) : courbes linéaires par morceaux à segments
+de largeur 2^k alignés, dernier segment constant, gain indexé par un
+mélange de Y et de max RVB (adaptatif selon max - Y), registres
+persistants d'un travail à l'autre.
+
+Nouvelles options :
+ - tonemap (none, bt2390, hable, clip ; défaut none) : une image PQ est
+   convertie en SDR BT.709 dans le même travail que la mise à l'échelle
+   (EOTF PQ, BT.2020 -> BT.709, courbe de tons, BT.1886, tramage) ; les
+   tables sont calculées ici (BT.2390 de libplacebo, cible 203 cd/m²,
+   contraste 1000:1) ;
+ - peak : crête de la source ; par défaut luminance maximale du maître
+   (comme libplacebo), sinon MaxCLL, sinon 1000 cd/m² ;
+ - desat : désaturation de la sortie (lignes Cb/Cr de la matrice).
+Sortie annoncée BT.709 limitée, métadonnées HDR retirées. Pas de repli
+logiciel pour le mappage : erreur si le G2D manque ou échoue. dither
+passe à « auto » (actif en mappage de tons). Sans mappage, le bloc HDR
+est désactivé à chaque travail (ses registres restent sinon).
+
+Contre libplacebo (bt.2390, options rapides) sur 9 images 4K -> 1080p
+du film « Hulk » : PSNR 47,2 dB (Y 48,1), SSIM 0,995 ; débit du G2D
+inchangé (120 i/s en P010 4K -> NV12 1080p).
+---
+ libavfilter/vf_scale_g2d.c | 662 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 644 insertions(+), 18 deletions(-)
+
+diff --git a/libavfilter/vf_scale_g2d.c b/libavfilter/vf_scale_g2d.c
+index ea5e89f7..86b4edfc 100755
+--- a/libavfilter/vf_scale_g2d.c
++++ b/libavfilter/vf_scale_g2d.c
+@@ -50,11 +50,21 @@
+  * changer de primaires ni de courbe ; les métadonnées (HDR10 comprises)
+  * sont recopiées. En cas d'échec du G2D (absent, refus, erreur) et si
+  * fallback=1, swscale (bicubique) prend le relais.
++ *
++ * Option tonemap (bt2390, hable, clip) : une image HDR10 (courbe PQ) est
++ * convertie en SDR BT.709 par le bloc HDR du G2D, dans le même travail que
++ * la mise à l'échelle (EOTF PQ, matrice BT.2020 -> BT.709, gain de tons,
++ * OETF BT.1886, tramage) : ni GPU ni processeur pour les pixels. Crête de
++ * la source : option peak, sinon métadonnées de l'image (luminance
++ * maximale du maître, comme libplacebo, puis MaxCLL), sinon 1000 cd/m².
++ * Sortie toujours en matrice BT.709, plage limitée ; pas de repli
++ * logiciel pour le mappage (erreur si le G2D manque ou échoue).
+  */
+ 
+ #include <dirent.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <math.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -69,6 +79,7 @@
+ 
+ #include "libavutil/buffer.h"
+ #include "libavutil/imgutils.h"
++#include "libavutil/mastering_display_metadata.h"
+ #include "libavutil/internal.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+@@ -236,7 +247,500 @@ static const uint32_t vcoef[7][9][4] = {
+       V4(68, 237, 182, 25), V4(59, 230, 193, 30), V4(50, 222, 204, 36), V4(43, 213, 213, 43) },
+ };
+ 
++/*
++ * --- Mappage de tons HDR10 -> SDR par le bloc HDR du G2D ---
++ * Même code que noyau/gs101/modules/video/g2d/essai/g2d-hdr.h de Pixel
++ * Server (prototype), où le fonctionnement relevé du matériel est décrit :
++ * registres HDR_LSI_L_* de cal_9845/regs-hdr.h (pilote d'affichage Samsung,
++ * GPL) à 0x3000 + 0x800 × couche ; YCbCr -> R'G'B' 10 bits -> EOTF (129
++ * points) -> matrice de gamut S2.16 -> gain de tons S10.16 (33 points,
++ * indice = mélange de Y et de max RVB) -> OETF (33 points) -> YCbCr.
++ * Segments de largeur 2^k alignés ; dernier segment constant ; registres
++ * persistants d'un travail à l'autre (COM_CTRL = 0 sans HDR).
++ * Courbe BT.2390 de libplacebo (espace PQ, knee_offset 1, point noir),
++ * cible SDR 203 cd/m², contraste 1000:1, BT.1886.
++ */
++enum g2d_hdr_courbe {
++    G2D_HDR_BT2390,
++    G2D_HDR_HABLE,
++    G2D_HDR_ECRETAGE,    /* pas de compression : écrêtage au blanc */
++};
++
++struct g2d_hdr_params {
++    enum g2d_hdr_courbe courbe;
++    double crete;        /* crête de la source, cd/m² (MaxCLL ou maître) ; 0 : 1000 */
++    double noir_src;    /* noir de la source, cd/m² ; libplacebo prend 0 (relevé) */
++    double blanc;        /* blanc SDR, cd/m² ; 0 : 203 */
++    double contraste;    /* contraste SDR ; 0 : 1000 */
++    double melange;        /* part de Y dans l'indice du gain (0 = max RVB) */
++    double melange_sat;    /* idem pour max - Y >= sat_max ; < 0 : = melange */
++    double sat_min, sat_max; /* bornes de max - Y (relatives, 0..1) du mélange adaptatif */
++    double echelle_gm;    /* facteur de la matrice de gamut (marge avant TM) ; 0 : 1 */
++    double noir_oetf;    /* noir (linéaire, relatif au blanc) de l'OETF du matériel ;
++                 * 0 : celui de la cible (1/contraste). Plus grand :
++                 * tons sombres désaturés (voir g2d_hdr_oetf) */
++    double biais;        /* ajouté à l'OETF hors noir, codes 10 bits : compense la
++                 * troncature RVB -> YCbCr 8 bits du G2D (≈ 2,3 sans
++                 * tramage, ≈ 1 avec) */
++};
++
++/*
++ * Réglages par défaut, choisis contre libplacebo (bt.2390, options rapides de
++ * l'enveloppe) sur 9 images du film « Hulk » (HDR10, 1000 cd/m²) et une mire
++ * (docs/portage/g2d.md § 12) : indice du gain = Y (mélange 1), sauf couleurs
++ * claires et saturées (max - Y de 5 à 25 % : vers moitié max RVB, moins
++ * d'écrêtage), noir de l'OETF 0,0002, biais 1,5 code (avec tramage).
++ */
++static void g2d_hdr_defauts(struct g2d_hdr_params *p, int tramage)
++{
++    memset(p, 0, sizeof(*p));
++    p->courbe = G2D_HDR_BT2390;
++    p->melange = 1;
++    p->melange_sat = 0.5;
++    p->sat_min = 0.05;
++    p->sat_max = 0.25;
++    p->echelle_gm = 1;
++    p->noir_oetf = 0.0002;
++    p->biais = tramage ? 1.5 : 2.3;
++}
++
++/* nombre de registres écrits par g2d_hdr_tables() */
++#define G2D_HDR_NREGS (2 + 17 + 17 + 65 + 129 + 9 + 3 + 3 + 17 + 33)
++
++#define G2D_HDR_BASE(bloc)    (0x3000 + 0x800 * (bloc))
++#define G2D_HDR_COM_CTRL    0x004
++#define G2D_HDR_MOD_CTRL    0x008
++#define G2D_HDR_OETF_POSX    0x00C
++#define G2D_HDR_OETF_POSY    0x050
++#define G2D_HDR_EOTF_POSX    0x094
++#define G2D_HDR_EOTF_POSY    0x198
++#define G2D_HDR_GM_COEF        0x39C
++#define G2D_HDR_GM_OFFS        0x3C0
++#define G2D_HDR_TM_COEF        0x3CC
++#define G2D_HDR_TM_RNGX        0x3D0
++#define G2D_HDR_TM_RNGY        0x3D4
++#define G2D_HDR_TM_POSX        0x3D8
++#define G2D_HDR_TM_POSY        0x41C
++
++/* --- PQ (SMPTE ST 2084) --- */
++static double g2d_pq_eotf(double e)    /* 0..1 -> cd/m² */
++{
++    const double m1 = 0.1593017578125, m2 = 78.84375;
++    const double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
++    double p, n;
++
++    if (e <= 0)
++        return 0;
++    p = pow(e, 1 / m2);
++    n = p - c1;
++    if (n < 0)
++        n = 0;
++    return 10000 * pow(n / (c2 - c3 * p), 1 / m1);
++}
++
++static double g2d_pq_inv(double l)    /* cd/m² -> 0..1 */
++{
++    const double m1 = 0.1593017578125, m2 = 78.84375;
++    const double c1 = 0.8359375, c2 = 18.8515625, c3 = 18.6875;
++    double y;
++
++    if (l <= 0)
++        return 0;
++    y = pow(l / 10000, m1);
++    return pow((c1 + c2 * y) / (1 + c3 * y), m2);
++}
++
++/* contexte des courbes (unités : cd/m²) */
++struct g2d_hdr_ctx {
++    struct g2d_hdr_params p;
++    double smin, smax, tmin, tmax;    /* bornes en PQ */
++    double lb, wout;        /* noir cible (BT.1886, encodé), blanc en entrée d'OETF */
++    double a, ea;            /* noir de l'OETF du matériel (linéaire, encodé) */
++    double hable_w;
++};
++
++static double g2d_hable(double x)
++{
++    const double A = 0.15, B = 0.50, C = 0.10, D = 0.20, E = 0.02, F = 0.30;
++
++    return (x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F;
++}
++
++/* courbe de tons sur les gris : luminance source -> luminance cible (cd/m²) */
++static double g2d_hdr_tons(const struct g2d_hdr_ctx *c, double l)
++{
++    const struct g2d_hdr_params *p = &c->p;
++
++    if (p->courbe == G2D_HDR_BT2390) {
++        /* libplacebo, src/tone_mapping.c : bt2390() (espace PQ) */
++        double r = c->smax - c->smin;
++        double minl = (c->tmin - c->smin) / r, maxl = (c->tmax - c->smin) / r;
++        double ks = 2 * maxl - 1;    /* (1 + knee_offset) × maxLum - knee_offset */
++        double bp = minl > 0 ? fmin(1 / minl, 4) : 4;
++        double gain = maxl < 1 ? 1 / (1 + minl / maxl * pow(1 - maxl, bp)) : 1;
++        double x = (g2d_pq_inv(l) - c->smin) / r;
++
++        if (x < 0)
++            x = 0;
++        if (ks < 1 && x >= ks) {
++            double tb = (x - ks) / (1 - ks), tb2 = tb * tb, tb3 = tb2 * tb;
++
++            x = (2 * tb3 - 3 * tb2 + 1) * ks + (tb3 - 2 * tb2 + tb) * (1 - ks) +
++                (-2 * tb3 + 3 * tb2) * maxl;
++        }
++        if (x < 1) {
++            x += minl * pow(1 - x, bp);
++            x = gain * (x - minl) + minl;
++        }
++        return g2d_pq_eotf(x * r + c->smin);
++    }
++    if (p->courbe == G2D_HDR_HABLE) {
++        /* Hable (Uncharted 2), normalisée : crête -> blanc */
++        double x = l / p->blanc * 2;    /* exposition ×2, comme mpv */
++
++        return p->blanc * g2d_hable(x) / c->hable_w;
++    }
++    return l < p->blanc ? l : p->blanc;
++}
++
++/*
++ * Encodage de sortie (libplacebo) : BT.1886 avec le noir de la cible,
++ * code = (L^(1/2,4) - lb) / (1 - lb), L relatif au blanc, lb = noir^(1/2,4).
++ */
++static double g2d_hdr_code(const struct g2d_hdr_ctx *c, double lt)
++{
++    double l = lt / c->p.blanc, v;
++
++    if (l > 1)
++        l = 1;
++    v = (pow(l > 0 ? l : 0, 1 / 2.4) - c->lb) / (1 - c->lb);
++    return v < 0 ? 0 : v;
++}
++
++/*
++ * OETF du matériel : code = (E(a + (1 - a) z / wout) - E(a)) / (1 - E(a)),
++ * E(l) = l^(1/2,4), a = noir_oetf. Pour les gris, le gain du TM compense
++ * (z est l'antécédent du code voulu) ; pour les couleurs, a > noir de la
++ * cible ajoute la même lumière aux trois composantes avant l'encodage, ce
++ * qui désature les tons sombres comme le fait libplacebo (mappage dans
++ * l'espace IPT, chrominance réduite avec l'intensité).
++ */
++static double g2d_hdr_oetf(const struct g2d_hdr_ctx *c, double z)
++{
++    double l = c->a + (1 - c->a) * z / c->wout;
++
++    if (l > 1)
++        l = 1;
++    return (pow(l, 1 / 2.4) - c->ea) / (1 - c->ea) * 1023;
++}
++
++/* entrée d'OETF (0..wout) pour une luminance cible */
++static double g2d_hdr_z(const struct g2d_hdr_ctx *c, double lt)
++{
++    double e = g2d_hdr_code(c, lt) * (1 - c->ea) + c->ea;
++    double z = (pow(e, 2.4) - c->a) / (1 - c->a);
++
++    return z < 0 ? 0 : z * c->wout;
++}
++
++/*
++ * Choix des points d'une courbe linéaire par morceaux sous les règles du
++ * matériel : nseg segments de largeur 2^k alignés couvrant [0, fin)
++ * (x[0..nseg-1] = débuts, x[nseg] = fin), le point fin valant pour tout
++ * x >= fin (le registre suivant reçoit la fin du domaine, 1024 ou 65536, qui
++ * déborde du champ et vaut 0 : segment constant). On part de blocs de
++ * largeur « large » et on coupe en deux le segment de plus grande erreur
++ * tant qu'il reste des points. f : valeur exacte ; tol : tolérance.
++ */
++typedef double (*g2d_hdr_fn)(const struct g2d_hdr_ctx *c, double x);
++
++static double g2d_seg_erreur(const struct g2d_hdr_ctx *c, g2d_hdr_fn f,
++                    g2d_hdr_fn tol, unsigned int x0, unsigned int w)
++{
++    double y0 = f(c, x0), y1 = f(c, x0 + w), e = 0;
++    unsigned int pas = w > 64 ? w / 64 : 1;
++
++    for (unsigned int d = pas; d < w; d += pas) {
++        double y = y0 + (y1 - y0) * d / w, v = f(c, x0 + d);
++        double t = fabs(y - v) / tol(c, x0 + d);
++
++        if (t > e)
++            e = t;
++    }
++    return e;
++}
++
++static void g2d_hdr_points(const struct g2d_hdr_ctx *c, g2d_hdr_fn f,
++                  g2d_hdr_fn tol, unsigned int nseg, unsigned int fin,
++                  unsigned int large, unsigned int *x)
++{
++    unsigned int m = 0, i;
++    double err[160];
++
++    /* blocs alignés : décomposition binaire de [0, fin) */
++    for (unsigned int a = 0, w; a < fin && m < nseg; a += w) {
++        for (w = large; (a % w) || a + w > fin; w /= 2)
++            ;
++        x[m++] = a;
++    }
++    for (i = 0; i < m; i++) {
++        unsigned int w = (i + 1 < m ? x[i + 1] : fin) - x[i];
++
++        err[i] = g2d_seg_erreur(c, f, tol, x[i], w);
++    }
++    while (m < nseg) {
++        unsigned int k = 0, w;
++
++        for (i = 1; i < m; i++)
++            if (err[i] > err[k])
++                k = i;
++        w = (k + 1 < m ? x[k + 1] : fin) - x[k];
++        if (w < 2 || err[k] <= 0)
++            break;
++        memmove(&x[k + 2], &x[k + 1], (m - k - 1) * sizeof(*x));
++        memmove(&err[k + 2], &err[k + 1], (m - k - 1) * sizeof(*err));
++        x[k + 1] = x[k] + w / 2;
++        err[k] = g2d_seg_erreur(c, f, tol, x[k], w / 2);
++        err[k + 1] = g2d_seg_erreur(c, f, tol, x[k + 1], w / 2);
++        m++;
++    }
++    /* points restants (courbe déjà exacte) : segments d'une unité à la fin */
++    while (m < nseg) {
++        x[m] = x[m - 1] + 1 < fin ? x[m - 1] + 1 : x[m - 1];
++        m++;
++    }
++    x[nseg] = fin;
++}
++
++/* --- fonctions des trois courbes --- */
++/* EOTF : code PQ 10 bits -> linéaire 16 bits (65535 = crête) */
++static double g2d_f_eotf(const struct g2d_hdr_ctx *c, double x)
++{
++    double v = g2d_pq_eotf(x / 1023) / c->p.crete * 65535;
++
++    return v > 65535 ? 65535 : v;
++}
++
++static double g2d_t_eotf(const struct g2d_hdr_ctx *c, double x)
++{
++    return (g2d_f_eotf(c, x) + 16) * 0.004;    /* 0,4 % ou 1/16 de code */
++}
++
++/* gain du TM pour un indice linéaire 16 bits (après GM) */
++static double g2d_f_gain(const struct g2d_hdr_ctx *c, double idx)
++{
++    double l, lt;
++
++    if (idx < 1)
++        idx = 1;
++    l = idx / 65535 * c->p.crete / c->p.echelle_gm;
++    lt = g2d_hdr_tons(c, l);
++    return g2d_hdr_z(c, lt) / idx;
++}
++
++/* tolérance du gain : un quart de code 10 bits en sortie (pente de l'OETF) */
++static double g2d_t_gain(const struct g2d_hdr_ctx *c, double idx)
++{
++    double z, d;
++
++    if (idx < 1)
++        idx = 1;
++    z = g2d_f_gain(c, idx) * idx;
++    d = (g2d_hdr_oetf(c, z + 8) - g2d_hdr_oetf(c, z > 8 ? z - 8 : 0)) / (z > 8 ? 16 : z + 8);
++    if (d < 1e-6)
++        d = 1e-6;
++    return 0.25 / (d * idx);
++}
++
++static double g2d_f_oetf(const struct g2d_hdr_ctx *c, double z)
++{
++    return g2d_hdr_oetf(c, z);
++}
++
++static double g2d_t_oetf(const struct g2d_hdr_ctx *c, double z)
++{
++    (void)c;
++    (void)z;
++    return 0.25;    /* un quart de code 10 bits */
++}
++
++static void g2d_hdr_ctx_init(struct g2d_hdr_ctx *c, const struct g2d_hdr_params *p)
++{
++    c->p = *p;
++    if (c->p.crete <= 0)
++        c->p.crete = 1000;
++    if (c->p.crete < 100)
++        c->p.crete = 100;
++    if (c->p.crete > 10000)
++        c->p.crete = 10000;
++    if (c->p.noir_src < 0)
++        c->p.noir_src = 0;
++    if (c->p.blanc <= 0)
++        c->p.blanc = 203;
++    if (c->p.contraste <= 0)
++        c->p.contraste = 1000;
++    if (c->p.echelle_gm <= 0)
++        c->p.echelle_gm = 1;
++    if (c->p.melange < 0)
++        c->p.melange = 0;
++    if (c->p.melange > 1)
++        c->p.melange = 1;
++    if (c->p.melange_sat < 0)
++        c->p.melange_sat = c->p.melange;
++    if (c->p.melange_sat > 1)
++        c->p.melange_sat = 1;
++    c->smin = g2d_pq_inv(c->p.noir_src);
++    c->smax = g2d_pq_inv(c->p.crete);
++    c->tmin = g2d_pq_inv(c->p.blanc / c->p.contraste);
++    c->tmax = g2d_pq_inv(c->p.blanc);
++    c->lb = pow(1 / c->p.contraste, 1 / 2.4);
++    c->a = c->p.noir_oetf > 0 ? c->p.noir_oetf : 1 / c->p.contraste;
++    c->ea = pow(c->a, 1 / 2.4);
++    c->wout = 61440;        /* blanc en entrée d'OETF : 0xF000 (aligné) */
++    c->hable_w = g2d_hable(c->p.crete / c->p.blanc * 2);
++    if (c->p.crete <= c->p.blanc && c->p.courbe == G2D_HDR_BT2390)
++        c->p.courbe = G2D_HDR_ECRETAGE;    /* rien à compresser */
++}
++
++static uint32_t g2d_hdr_y_oetf(const struct g2d_hdr_ctx *c, unsigned int x)
++{
++    double v = g2d_f_oetf(c, x);
++
++    if (x > 0)
++        v += c->p.biais;
++    return v > 1023 ? 1023 : (uint32_t)lround(v);
++}
++
++static uint32_t g2d_s(double v, double un, uint32_t masque)
++{
++    long r = lround(v * un);
++
++    return (uint32_t)r & masque;
++}
++
++/*
++ * Remplit r[G2D_HDR_NREGS] pour le bloc « bloc » ; erreurs maximales des
++ * trois approximations (en unités de tolérance) dans err[3] si non NULL.
++ * Matrice de gamut : BT.2020 -> BT.709 (linéaire).
++ */
++static unsigned int g2d_hdr_tables(const struct g2d_hdr_params *p, unsigned int bloc,
++                      struct g2d_reg *r, double *err)
++{
++    static const double m2020_709[9] = {
++        1.660491, -0.587641, -0.072850,
++        -0.124550, 1.132900, -0.008349,
++        -0.018151, -0.100579, 1.118730,
++    };
++    struct g2d_hdr_ctx c;
++    unsigned int xe[129], xo[33], xt[33], n = 0, i, fin;
++    uint32_t b = G2D_HDR_BASE(bloc);
++    double ye, e;
++
++    g2d_hdr_ctx_init(&c, p);
++
++    /* EOTF : fin = premier code (multiple de 16) où la crête est atteinte */
++    fin = 1008;
++    for (i = 16; i <= 1008; i += 16)
++        if (g2d_f_eotf(&c, i) >= 65535) {
++            fin = i;
++            break;
++        }
++    g2d_hdr_points(&c, g2d_f_eotf, g2d_t_eotf, 127, fin, 16, xe);
++    xe[128] = 1024;
++    /* gain : dernier segment [64512, 65535] (gain constant) */
++    g2d_hdr_points(&c, g2d_f_gain, g2d_t_gain, 31, 64512, 4096, xt);
++    xt[32] = 65536;
++    /* OETF : au-delà du blanc (61440), 1023 */
++    g2d_hdr_points(&c, g2d_f_oetf, g2d_t_oetf, 31, (unsigned int)c.wout, 4096, xo);
++    xo[32] = 65536;
++
++    if (err) {
++        err[0] = err[1] = err[2] = 0;
++        for (i = 0; i < 127; i++) {
++            e = g2d_seg_erreur(&c, g2d_f_eotf, g2d_t_eotf, xe[i], xe[i + 1] - xe[i]);
++            err[0] = e > err[0] ? e : err[0];
++        }
++        for (i = 0; i < 31; i++) {
++            e = g2d_seg_erreur(&c, g2d_f_gain, g2d_t_gain, xt[i], xt[i + 1] - xt[i]);
++            err[1] = e > err[1] ? e : err[1];
++            e = g2d_seg_erreur(&c, g2d_f_oetf, g2d_t_oetf, xo[i], xo[i + 1] - xo[i]);
++            err[2] = e > err[2] ? e : err[2];
++        }
++    }
++
++    r[n].offset = b + G2D_HDR_COM_CTRL;
++    r[n++].value = 1;
++    for (i = 0; i < 33; i += 2) {    /* OETF */
++        r[n].offset = b + G2D_HDR_OETF_POSX + 2 * i;
++        r[n++].value = (xo[i] & 0xFFFF) | (i + 1 < 33 ? (xo[i + 1] & 0xFFFF) << 16 : 0);
++    }
++    for (i = 0; i < 33; i += 2) {
++        uint32_t y0 = g2d_hdr_y_oetf(&c, xo[i < 32 ? i : 31]);
++        uint32_t y1 = i + 1 < 33 ? g2d_hdr_y_oetf(&c, xo[i + 1 < 32 ? i + 1 : 31]) : 0;
++
++        r[n].offset = b + G2D_HDR_OETF_POSY + 2 * i;
++        r[n++].value = (y0 & 0xFFF) | (y1 & 0xFFF) << 16;
++    }
++    for (i = 0; i < 129; i += 2) {    /* EOTF */
++        r[n].offset = b + G2D_HDR_EOTF_POSX + 2 * i;
++        r[n++].value = (xe[i] & 0x3FF) | (i + 1 < 129 ? (xe[i + 1] & 0x3FF) << 16 : 0);
++    }
++    for (i = 0; i < 129; i++) {
++        ye = g2d_f_eotf(&c, xe[i < 128 ? i : 127]);
++        r[n].offset = b + G2D_HDR_EOTF_POSY + 4 * i;
++        r[n++].value = (uint32_t)lround(ye);
++    }
++    for (i = 0; i < 9; i++) {    /* GM, S2.16 */
++        r[n].offset = b + G2D_HDR_GM_COEF + 4 * i;
++        r[n++].value = g2d_s(m2020_709[i] * c.p.echelle_gm, 65536, 0x7FFFF);
++    }
++    for (i = 0; i < 3; i++) {
++        r[n].offset = b + G2D_HDR_GM_OFFS + 4 * i;
++        r[n++].value = 0;
++    }
++    /* TM : Y BT.709 sur 10 bits, mélange fixe */
++    {
++        uint32_t mel = (uint32_t)lround(c.p.melange * 256);
++        uint32_t mels = (uint32_t)lround(c.p.melange_sat * 256);
++        uint32_t x0 = (uint32_t)lround(c.p.sat_min * 65535), x1 = (uint32_t)lround(c.p.sat_max * 65535);
++
++        if (x0 > 65535)
++            x0 = 65535;
++        if (x1 > 65535 || x1 <= x0)
++            x1 = x0 < 65535 ? 65535 : x0;
++        r[n].offset = b + G2D_HDR_TM_COEF;
++        r[n++].value = 218 | 732 << 10 | 74 << 20;    /* 0,2126 / 0,7152 / 0,0722 */
++        r[n].offset = b + G2D_HDR_TM_RNGX;
++        r[n++].value = x1 << 16 | x0;
++        r[n].offset = b + G2D_HDR_TM_RNGY;
++        r[n++].value = mels << 9 | mel;
++    }
++    for (i = 0; i < 33; i += 2) {
++        r[n].offset = b + G2D_HDR_TM_POSX + 2 * i;
++        r[n++].value = (xt[i] & 0xFFFF) | (i + 1 < 33 ? (xt[i + 1] & 0xFFFF) << 16 : 0);
++    }
++    for (i = 0; i < 33; i++) {
++        r[n].offset = b + G2D_HDR_TM_POSY + 4 * i;
++        r[n++].value = g2d_s(g2d_f_gain(&c, xt[i < 32 ? i : 31]), 65536, 0x7FFFFFF);
++    }
++    r[n].offset = b + G2D_HDR_MOD_CTRL;
++    r[n++].value = 0x27;        /* TEN | GEN | EEN | OEN */
++    return n;
++}
++
++/* désactivation du bloc (travail sans HDR) */
++static unsigned int g2d_hdr_arret(unsigned int bloc, struct g2d_reg *r)
++{
++    r[0].offset = G2D_HDR_BASE(bloc) + G2D_HDR_COM_CTRL;
++    r[0].value = 0;
++    r[1].offset = G2D_HDR_BASE(bloc) + G2D_HDR_MOD_CTRL;
++    r[1].value = 0;
++    return 2;
++}
++
+ enum { ENTREE_AUTO, ENTREE_EXPBUF, ENTREE_USERPTR, ENTREE_COPIE };
++enum { TONS_AUCUN = -1, TONS_BT2390 = G2D_HDR_BT2390, TONS_HABLE = G2D_HDR_HABLE,
++       TONS_ECRETAGE = G2D_HDR_ECRETAGE };
+ enum { MODE_EXPBUF, MODE_USERPTR, MODE_COPIE, MODE_LOGICIEL, MODE_NB };
+ static const char *const noms_modes[MODE_NB] = { "expbuf", "userptr", "copy", "swscale" };
+ 
+@@ -265,6 +769,9 @@ typedef struct ScaleG2DContext {
+     int dither;
+     int input;
+     int fallback;
++    int tonemap;            ///< TONS_*
++    double peak;            ///< crête imposée (cd/m²), 0 : métadonnées
++    double desat;           ///< désaturation de la sortie (0..1) en mappage de tons
+ 
+     int g2d;                ///< /dev/g2d, ou -1
+     int tas;                ///< /dev/dma_heap/system, ou -1
+@@ -274,9 +781,13 @@ typedef struct ScaleG2DContext {
+     size_t taille_sortie, taille_entree;
+     int pas_sortie, pas_entree;
+ 
+-    struct g2d_reg extra[512];
++    struct g2d_reg extra[1024];
+     unsigned nb_extra;
+-    int cle_extra;          ///< matrice et jeux de coefficients des registres en place
++    int cle_extra;          ///< matrices et jeux de coefficients des registres en place
++    double crete_extra;     ///< crête et courbe des tables HDR en place (0 : pas de HDR)
++    double crete_vue;       ///< dernière crête annoncée dans le journal
++    int64_t nb_tons;        ///< images passées par le mappage de tons
++    int avert_trc;          ///< avertissement « source non PQ » donné
+ 
+     G2DExport exports[NB_EXPORTS];
+     int nb_exports;
+@@ -296,6 +807,7 @@ static av_cold int scale_g2d_init(AVFilterContext *ctx)
+     s->g2d = -1;            /* uninit ne ferme pas le descripteur 0 après un refus */
+     s->tas = -1;
+     s->cle_extra = -1;
++    s->crete_extra = -1;
+     if (s->format != AV_PIX_FMT_NONE && s->format != AV_PIX_FMT_NV12 &&
+         s->format != AV_PIX_FMT_P010) {
+         av_log(ctx, AV_LOG_ERROR, "format de sortie %s non pris en charge (nv12, p010)\n",
+@@ -308,8 +820,9 @@ static av_cold int scale_g2d_init(AVFilterContext *ctx)
+         if (s->g2d >= 0)
+             close(s->g2d);
+         s->g2d = -1;
+-        if (!s->fallback) {
+-            av_log(ctx, AV_LOG_ERROR, "/dev/g2d : %s\n", av_err2str(err));
++        if (!s->fallback || s->tonemap != TONS_AUCUN) {
++            av_log(ctx, AV_LOG_ERROR, "/dev/g2d : %s%s\n", av_err2str(err),
++                   s->tonemap != TONS_AUCUN ? " (pas de mappage de tons sans G2D)" : "");
+             return err;
+         }
+         av_log(ctx, AV_LOG_WARNING, "/dev/g2d : %s ; repli sur swscale\n",
+@@ -348,6 +861,9 @@ static av_cold void scale_g2d_uninit(AVFilterContext *ctx)
+                s->nb_images[MODE_USERPTR], s->nb_images[MODE_COPIE],
+                s->nb_images[MODE_LOGICIEL], g ? s->laptime_us / 1e3 / g : 0.0,
+                g ? s->ioctl_us / 1e3 / g : 0.0);
++    if (s->nb_tons)
++        av_log(ctx, AV_LOG_INFO, "%"PRId64" images HDR10 -> SDR par le bloc HDR du G2D\n",
++               s->nb_tons);
+ 
+     vider_exports(s);
+     av_buffer_pool_uninit(&s->pool_sortie);
+@@ -374,6 +890,16 @@ static int query_formats(const AVFilterContext *ctx,
+     ret = ff_formats_ref(ff_make_format_list(fmts), &cfg_in[0]->formats);
+     if (ret < 0)
+         return ret;
++    if (s->tonemap != TONS_AUCUN) {
++        /* sortie toujours BT.709 limitée, quelle que soit l'entrée */
++        if ((ret = ff_formats_ref(ff_all_color_spaces(), &cfg_in[0]->color_spaces)) < 0 ||
++            (ret = ff_formats_ref(ff_all_color_ranges(), &cfg_in[0]->color_ranges)) < 0 ||
++            (ret = ff_formats_ref(ff_make_formats_list_singleton(AVCOL_SPC_BT709),
++                                  &cfg_out[0]->color_spaces)) < 0 ||
++            (ret = ff_formats_ref(ff_make_formats_list_singleton(AVCOL_RANGE_MPEG),
++                                  &cfg_out[0]->color_ranges)) < 0)
++            return ret;
++    }
+     if (s->format != AV_PIX_FMT_NONE)
+         return ff_formats_ref(ff_make_formats_list_singleton(s->format),
+                               &cfg_out[0]->formats);
+@@ -406,6 +932,7 @@ static int scale_g2d_config_output(AVFilterLink *outlink)
+     av_buffer_pool_uninit(&s->pool_sortie);
+     av_buffer_pool_uninit(&s->pool_entree);
+     s->cle_extra = -1;
++    s->crete_extra = -1;
+     s->pas_sortie = FFALIGN(w * (outlink->format == AV_PIX_FMT_P010 ? 2 : 1), 64);
+     s->taille_sortie = FFALIGN((size_t)s->pas_sortie * h * 3 / 2, 4096);
+     av_log(ctx, AV_LOG_VERBOSE, "%dx%d %s -> %dx%d %s%s\n", inlink->w, inlink->h,
+@@ -690,20 +1217,32 @@ static unsigned ecrire_filtre(struct g2d_reg *r, uint32_t base, unsigned iv, uns
+     return n;
+ }
+ 
+-static void preparer_extra(ScaleG2DContext *s, int matrice, uint32_t xs, uint32_t ys)
++/*
++ * Registres « en plus » : matrices (source msrc, cible mdst), filtre
++ * polyphasé, bloc HDR de la couche 0 (tables si hp, sinon désactivé : ses
++ * registres restent d'un travail à l'autre, même d'un autre processus).
++ */
++static void preparer_extra(ScaleG2DContext *s, int msrc, int mdst, uint32_t xs, uint32_t ys,
++                           const struct g2d_hdr_params *hp, double chroma)
+ {
+-    int cle = matrice | (coef_index(xs, s->quality) << 4) | (coef_index(ys, s->quality) << 8);
++    int cle = msrc | (mdst << 3) | (coef_index(xs, s->quality) << 6) |
++              (coef_index(ys, s->quality) << 9) | (lrint(chroma * 1000) << 12);
++    double crete = hp ? hp->crete + hp->courbe * 1e6 + hp->biais * 1e8 : 0;
+     unsigned n = 0;
+ 
+-    if (cle == s->cle_extra)
++    if (cle == s->cle_extra && crete == s->crete_extra)
+         return;
+     for (int i = 0; i < 9; i++, n++) {        /* cible : RVB -> YCbCr */
++        int16_t v = (int16_t)rgb2ycbcr[mdst][i];
++
++        if (i >= 3)                             /* lignes Cb et Cr */
++            v = (int16_t)lrint(v * chroma);
+         s->extra[n].offset = 0x2100 + 4 * i;
+-        s->extra[n].value  = rgb2ycbcr[matrice][i];
++        s->extra[n].value  = (uint16_t)v;
+     }
+     for (int i = 0; i < 9; i++, n++) {        /* source 0 : YCbCr -> RVB */
+         s->extra[n].offset = 0x2000 + 4 * i;
+-        s->extra[n].value  = ycbcr2rgb[matrice][i];
++        s->extra[n].value  = ycbcr2rgb[msrc][i];
+     }
+     if (xs != G2D_SCALE_FACTOR(1, 1) || ys != G2D_SCALE_FACTOR(1, 1)) {
+         n += ecrire_filtre(s->extra + n, 0x6000, coef_index(ys, s->quality),
+@@ -712,8 +1251,37 @@ static void preparer_extra(ScaleG2DContext *s, int matrice, uint32_t xs, uint32_
+         n += ecrire_filtre(s->extra + n, 0x6000 + 0x200, coef_index(ys / 2, s->quality),
+                            coef_index(xs / 2, s->quality));
+     }
++    if (hp)
++        n += g2d_hdr_tables(hp, 0, s->extra + n, NULL);
++    else
++        n += g2d_hdr_arret(0, s->extra + n);
+     s->nb_extra = n;
+     s->cle_extra = cle;
++    s->crete_extra = crete;
++}
++
++/* Crête de la source (cd/m²) : option, maître (comme libplacebo), MaxCLL, 1000. */
++static double crete_source(const ScaleG2DContext *s, const AVFrame *f)
++{
++    const AVFrameSideData *sd;
++
++    if (s->peak > 0)
++        return s->peak;
++    sd = av_frame_get_side_data(f, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
++    if (sd) {
++        const AVMasteringDisplayMetadata *m = (const AVMasteringDisplayMetadata *)sd->data;
++
++        if (m->has_luminance && av_q2d(m->max_luminance) >= 5)
++            return av_q2d(m->max_luminance);
++    }
++    sd = av_frame_get_side_data(f, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
++    if (sd) {
++        const AVContentLightMetadata *c = (const AVContentLightMetadata *)sd->data;
++
++        if (c->MaxCLL >= 5)
++            return c->MaxCLL;
++    }
++    return 1000;
+ }
+ 
+ static int matrice_image(const AVFrame *f)
+@@ -771,6 +1339,13 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+     const uint32_t mode_out = G2D_FMT_NV12 | (bpp_out == 2 ? G2D_FMT_YCBCR_10BIT : 0);
+     const int matrice = matrice_image(in);
+     const uint32_t large = (matrice & 1) ? G2D_YCBCRMODE_WIDE : 0;
++    /* mappage de tons : sortie BT.709 limitée ; tables HDR pour une source PQ */
++    const int tons = s->tonemap != TONS_AUCUN;
++    const int hdr = tons && in->color_trc == AVCOL_TRC_SMPTE2084;
++    const int mdst = tons ? 2 : matrice;
++    const uint32_t large_out = tons ? 0 : large;
++    const int tramage = s->dither < 0 ? hdr : s->dither;
++    struct g2d_hdr_params hp;
+     uint32_t tc[G2DSFR_DST_FIELD_COUNT] = { 0 }, sc[G2DSFR_SRC_FIELD_COUNT] = { 0 };
+     struct g2d_layer_data source, *cible;
+     struct g2d_task_data t = { 0 };
+@@ -857,8 +1432,9 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+     tc[G2DSFR_IMG_BOTTOM]    = out->height;
+     tc[G2DSFR_IMG_WIDTH]     = out->linesize[0] / bpp_out;
+     tc[G2DSFR_IMG_HEIGHT]    = out->height;
+-    tc[G2DSFR_DST_YCBCRMODE] = G2D_YCBCRMODE_OFFX | G2D_YCBCRMODE_OFFY | large |
+-                               (s->dither && bpp_in > bpp_out ? G2D_YCBCRMODE_DITHER : 0);
++    tc[G2DSFR_DST_YCBCRMODE] = G2D_YCBCRMODE_OFFX | G2D_YCBCRMODE_OFFY | large_out |
++                               (tramage && (bpp_in > bpp_out || hdr) && bpp_out == 1 ?
++                                G2D_YCBCRMODE_DITHER : 0);
+ 
+     sc[G2DSFR_IMG_COLORMODE]  = mode_in;
+     sc[G2DSFR_IMG_RIGHT]      = in->width;
+@@ -876,7 +1452,24 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+     sc[G2DSFR_SRC_BLEND]      = G2D_BLEND_SRCCOPY;
+     sc[G2DSFR_SRC_YCBCRMODE]  = large;      /* matrice 0 de la source (0x2000) */
+ 
+-    preparer_extra(s, matrice, xs, ys);
++    if (hdr) {
++        g2d_hdr_defauts(&hp, tramage && bpp_out == 1);
++        hp.courbe = s->tonemap;
++        hp.crete = crete_source(s, in);
++        if (bpp_out == 2)
++            hp.biais = 0;               /* P010 : pas de troncature à 8 bits */
++        if (hp.crete != s->crete_vue) {
++            av_log(ctx, AV_LOG_VERBOSE, "mappage de tons %s, crête de la source %.0f cd/m²\n",
++                   s->tonemap == TONS_HABLE ? "hable" : s->tonemap == TONS_ECRETAGE ? "clip" : "bt2390",
++                   hp.crete);
++            s->crete_vue = hp.crete;
++        }
++    } else if (tons && !s->avert_trc) {
++        av_log(ctx, AV_LOG_WARNING, "source non PQ (%s) : matrice BT.709 seulement, sans mappage de tons\n",
++               av_color_transfer_name(in->color_trc));
++        s->avert_trc = 1;
++    }
++    preparer_extra(s, matrice, mdst, xs, ys, hdr ? &hp : NULL, tons ? 1 - s->desat : 1);
+ 
+     t.num_source = 1;
+     t.source = &source;
+@@ -905,6 +1498,24 @@ static int traiter_g2d(AVFilterContext *ctx, const AVFrame *in, AVFrame *out,
+     }
+     s->laptime_us += t.laptime_in_usec;
+     s->nb_images[mode]++;
++    if (tons) {
++        out->colorspace  = AVCOL_SPC_BT709;
++        out->color_range = AVCOL_RANGE_MPEG;
++    }
++    if (hdr) {
++        static const enum AVFrameSideDataType hdr_sd[] = {
++            AV_FRAME_DATA_MASTERING_DISPLAY_METADATA, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL,
++            AV_FRAME_DATA_DYNAMIC_HDR_PLUS, AV_FRAME_DATA_DYNAMIC_HDR_VIVID,
++            AV_FRAME_DATA_DOVI_RPU_BUFFER, AV_FRAME_DATA_DOVI_METADATA,
++            AV_FRAME_DATA_AMBIENT_VIEWING_ENVIRONMENT,
++        };
++
++        out->color_trc       = AVCOL_TRC_BT709;
++        out->color_primaries = AVCOL_PRI_BT709;
++        for (int i = 0; i < FF_ARRAY_ELEMS(hdr_sd); i++)
++            av_frame_remove_side_data(out, hdr_sd[i]);
++        s->nb_tons++;
++    }
+     return 0;
+ }
+ 
+@@ -965,8 +1576,12 @@ static int scale_g2d_filter_frame(AVFilterLink *inlink, AVFrame *in)
+         }
+         if (ret >= 0)
+             goto envoi;
+-        if (!s->fallback)
++        if (!s->fallback || s->tonemap != TONS_AUCUN) {
++            if (s->tonemap != TONS_AUCUN)
++                av_log(ctx, AV_LOG_ERROR, "G2D : %s ; pas de repli logiciel pour le mappage de tons\n",
++                       av_err2str(ret));
+             goto fin;
++        }
+         if (ret != AVERROR(ENOTSUP)) {
+             av_log(ctx, AV_LOG_WARNING, "repli sur swscale\n");
+             s->logiciel = 1;
+@@ -1007,16 +1622,27 @@ static const AVOption scale_g2d_options[] = {
+       { .i64 = AV_PIX_FMT_NONE }, AV_PIX_FMT_NONE, INT_MAX, .flags = FLAGS },
+     { "quality", "filtre polyphasé : 0 = choix de libacryl, < 0 plus doux, > 0 plus net",
+       OFFSET(quality), AV_OPT_TYPE_INT, { .i64 = 0 }, -5, 5, FLAGS },
+-    { "dither", "tramage en réduction 10 -> 8 bits", OFFSET(dither), AV_OPT_TYPE_BOOL,
+-      { .i64 = 0 }, 0, 1, FLAGS },
++    { "dither", "tramage en sortie 8 bits (auto : en mappage de tons seulement)", OFFSET(dither),
++      AV_OPT_TYPE_BOOL, { .i64 = -1 }, -1, 1, FLAGS },
+     { "input", "tampon d'entrée", OFFSET(input), AV_OPT_TYPE_INT,
+       { .i64 = ENTREE_AUTO }, ENTREE_AUTO, ENTREE_COPIE, FLAGS, .unit = "input" },
+         { "auto",    "expbuf, sinon userptr, sinon copie", 0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_AUTO },    0, 0, FLAGS, .unit = "input" },
+         { "expbuf",  "dma-buf exporté du décodeur V4L2",   0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_EXPBUF },  0, 0, FLAGS, .unit = "input" },
+         { "userptr", "adresses de l'image (USERPTR)",      0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_USERPTR }, 0, 0, FLAGS, .unit = "input" },
+         { "copy",    "copie dans un dma-buf",              0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_COPIE },   0, 0, FLAGS, .unit = "input" },
+-    { "fallback", "swscale si le G2D est absent ou échoue", OFFSET(fallback), AV_OPT_TYPE_BOOL,
+-      { .i64 = 1 }, 0, 1, FLAGS },
++    { "fallback", "swscale si le G2D est absent ou échoue (sans mappage de tons)", OFFSET(fallback),
++      AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
++    { "tonemap", "HDR10 (PQ) -> SDR BT.709 par le bloc HDR du G2D", OFFSET(tonemap), AV_OPT_TYPE_INT,
++      { .i64 = TONS_AUCUN }, TONS_AUCUN, TONS_ECRETAGE, FLAGS, .unit = "tonemap" },
++        { "none",    "pas de mappage (couleurs inchangées)", 0, AV_OPT_TYPE_CONST, { .i64 = TONS_AUCUN },    0, 0, FLAGS, .unit = "tonemap" },
++        { "bt2390",  "BT.2390 (EETF), comme libplacebo",     0, AV_OPT_TYPE_CONST, { .i64 = TONS_BT2390 },   0, 0, FLAGS, .unit = "tonemap" },
++        { "bt.2390", "BT.2390 (EETF), comme libplacebo",     0, AV_OPT_TYPE_CONST, { .i64 = TONS_BT2390 },   0, 0, FLAGS, .unit = "tonemap" },
++        { "hable",   "Hable (Uncharted 2)",                  0, AV_OPT_TYPE_CONST, { .i64 = TONS_HABLE },    0, 0, FLAGS, .unit = "tonemap" },
++        { "clip",    "écrêtage au blanc SDR",                0, AV_OPT_TYPE_CONST, { .i64 = TONS_ECRETAGE }, 0, 0, FLAGS, .unit = "tonemap" },
++    { "peak", "crête de la source en cd/m² (0 : métadonnées HDR10, sinon 1000)", OFFSET(peak),
++      AV_OPT_TYPE_DOUBLE, { .dbl = 0 }, 0, 10000, FLAGS },
++    { "desat", "désaturation de la sortie en mappage de tons (0 : aucune)", OFFSET(desat),
++      AV_OPT_TYPE_DOUBLE, { .dbl = 0 }, 0, 1, FLAGS },
+     { NULL }
+ };
+ 
+@@ -1040,7 +1666,7 @@ static const AVFilterPad scale_g2d_outputs[] = {
+ 
+ const FFFilter ff_vf_scale_g2d = {
+     .p.name        = "scale_g2d",
+-    .p.description = NULL_IF_CONFIG_SMALL("Mise à l'échelle NV12/P010 par le G2D Samsung (gs101)."),
++    .p.description = NULL_IF_CONFIG_SMALL("Mise à l'échelle NV12/P010 et HDR10 -> SDR par le G2D Samsung (gs101)."),
+     .p.priv_class  = &scale_g2d_class,
+     .priv_size     = sizeof(ScaleG2DContext),
+     .init          = scale_g2d_init,
+-- 
+2.47.3
+
