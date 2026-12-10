@@ -6984,6 +6984,130 @@ Avant, le serveur ne lançait l'hybride qu'en plus des places de la carte. Sur l
 
 Rien sur le système. Seulement une variante de notre FFmpeg avec cuvid (pour `-resize`), construite dans `C:\pfbench` et effacée à la fin avec les films et les caches.
 
+### XviD en AVI : remuxé pour Media3, et les temps des B-frames rétablis (2026-12-08)
+
+Le propriétaire voyait le son décalé de l'image sur la TV (Realtek RTD2851A, `OMX.realtek.video.decoder`), en lecture directe de `Lost.S03E02…XviD.avi`. Le fichier lui-même est synchrone : vidéo 2431,92 s, audio 2431,97 s.
+
+Ce qu'est ce fichier (lu dans son `idx1`, sans le lire sur le serveur) :
+- MEncoder, XviD 608×336 à 25 i/s ;
+- **pas** de B-frames empaquetées : aucun paquet ne contient deux VOP, contrairement à ce qu'on pensait. Il y a 780 I, 22 943 P et 37 075 B, en ordre de décodage (I P B B P…) ;
+- MP3 à 48 kHz et 128 kb/s, une trame de 384 o par bloc (en-tête `scale 1152 / rate 48000`, 101 332 blocs).
+
+Ce que fait Media3 1.11.1 (`ChunkReader`, décompilé) : chaque bloc reçoit le temps `durée × rang / nombre de blocs`, donc dans l'ordre de **décodage**. Les B-frames sortent ainsi avec les temps de leurs voisines. Sur la TV, pendant une lecture directe de ce type, `VideoRenderQualityTracker` a signalé en continu des images « plus tôt qu'attendu ». Le décodeur Realtek a aussi échoué (`0x80001009`) sur S03E03, un fichier de la même série. Côté extracteur, l'erreur ne vaut qu'une à deux images (40 à 80 ms). Ce qui s'y ajoute vient du décodeur et du rendu de la TV, qui reçoivent ces temps faux. Cette part n'a pas été mesurée à la caméra : la TV était occupée.
+
+Mesuré sur un fichier de test (pas Lost), avec le FFmpeg 9.0.2 de Windows :
+- fichier : éclair et bip toutes les 2 s, `mpeg4 -vtag XVID -bf 2`, MP3 128 kb/s à 48 kHz, en-tête audio réécrit comme celui de MEncoder ;
+- remux en HLS fMP4 sans `+genpts` : pts = dts pour chaque image, donc l'ordre de décodage, comme dans Media3 ;
+- avec `-fflags +genpts` : pts rétablis (0,12 / 0,04 / 0,08…) ;
+- après un saut à 60 s (`-noaccurate_seek -ss 60`), bip moins éclair : −1 à −17 ms. C'est moins d'une trame MP3 (24 ms), donc synchrone.
+
+Ce qui change :
+- pour `androidtv@1` et `android-mobile@1`, le MPEG-4 Part 2 n'est plus lu en direct depuis un AVI. Il est remuxé en HLS fMP4, image et son copiés ;
+- une vidéo MPEG-4 copiée reçoit `-fflags +genpts` en entrée et `-bsf:v mpeg4_unpack_bframes` en sortie. Ce filtre ne change rien à un flux non empaqueté, et rend valide en MP4 un DivX empaqueté.
+
+Sur le téléphone (2026-12-10) :
+- **Montage :** Pixel 9 Pro (Android 17), app mobile de débogage, ADB en Wi-Fi. Serveur jetable dans un conteneur (`--cpus 2 --memory 1g`), avec `adb reverse`, compte de test. Même fichier de test (éclair et bip toutes les 2 s). Son et image enregistrés par scrcpy 5.0.1 (`--audio-source=playback`, 60 i/s), puis bip moins éclair mesuré sur l'enregistrement. Ce chiffre inclut le biais propre à scrcpy, qui n'est pas mesuré.
+- **Décodeur :** le téléphone choisit `c2.exynos.mpeg4.decoder`, matériel, dans les deux cas. Aucune alerte `VideoRenderQualityTracker` dans un cas comme dans l'autre, contrairement à la TV.
+- **Lecture directe de l'AVI (serveur sans le correctif) :** −25 à +36 ms, médiane +24 ms, sur 18 couples hors démarrage.
+- **Remux en fMP4 (serveur corrigé) :** +5 à +74 ms, médiane +30 ms, sur 19 couples hors démarrage.
+- **Hors mesure :** les 2 ou 3 premiers couples de chaque enregistrement (−130 à −500 ms) tombent pendant la mise en route de la capture, dans les deux cas.
+- **Verdict :** le téléphone n'avait pas le gros décalage de la TV, son décodeur Exynos remet les images en ordre lui-même. Le remux le garde synchrone, à quelques millisecondes près de la lecture directe, avec un écart plus dispersé. La cause de cette dispersion n'est pas établie.
+
+## Le banc rapide des modes d'énergie (ADR 0062, 2026-12-06)
+
+But : que le serveur mesure lui-même, en quelques minutes et sans film, combien de conversions chaque chaîne tient, pour que `Estimate` et les préréglages (éco, équilibré, max) partent de chiffres et non de suppositions. Puis vérifier ces chiffres face aux bancs longs déjà faits (plus haut).
+
+### Ce que fait le banc
+
+- **Les échantillons sont faits par la machine :** un motif `testsrc2` encodé par la machine elle-même, 48 images puis recopiées sans réencoder jusqu'à 60 s :
+  - « 4K HDR10 HEVC » : 3840×2160, 10 bits, 40 Mb/s, métadonnées HDR10 ;
+  - « 1080p H.264 » : 20 Mb/s.
+  
+  L'encodeur est le premier qui marche : NVENC, puis VA-API, puis libx265/libx264. Le filtre `noise` a été retiré du motif, car notre FFmpeg ne l'a pas (`FF_FILTERS`).
+- **Les conversions sont celles du serveur.** Le plan de `playback.Decide` est celui de Chrome en 1080p : 6 Mb/s au plus depuis la source 1080p, et les tons HDR vers 1 000 nits pour la 4K. Elles passent par `Engine.Start`, donc avec `-readrate 1.5` et la première minute d'avance.
+- **La recherche, chaîne par chaîne :** le nombre de conversions ensemble qui gardent toutes ≥ 1,2× le temps réel. Il y a au plus 5 essais, et le suivant est deviné par la vitesse totale divisée par 1,2. Pour chaque chaîne, le banc garde aussi :
+  - ce qui la borne (décodeur, sessions NVENC, processeur, mémoire) ;
+  - le nombre d'hybrides en plus (décodage sur le processeur) ;
+  - la part de processeur prise ;
+  - les watts au repos et au travail : `nvidia-smi`, RAPL, hwmon d'AMD.
+- **Aucun spectateur gêné :** une lecture qui démarre arrête l'essai en cours, et le banc le refait 2 min après la dernière lecture.
+- **Empreinte**, pour savoir quand refaire le banc : les chaînes et leurs pilotes, la version de notre FFmpeg, le modèle et le nombre de cœurs du processeur.
+- **Validation contre des films :** `quickbench_test.go`, mode film (`BANC_RAPIDE_FILM4K`, `BANC_RAPIDE_FILM1080`). Il fait le même banc avec un extrait de vrai film recopié sans réencoder, mesuré sur une fenêtre de 20 s au lieu de 3 s.
+
+### Les trois machines
+
+Chaque fois, le motif d'abord, puis les films aussitôt après, rien d'autre de lourd sur la machine.
+
+**Le portable** (Ryzen 5 5600H ×12, RTX 3050 portable pilote 620.73.04, Vega par VA-API, Ubuntu live noyau 7.0.0-44). FFmpeg de développement `ffmpeg-93/ffmpeg_g` : sans libx265, sans Vulkan, et sans `tonemap_protoflix_cuda` détecté. Films : Interstellar 4K HDR10 (la version longue, depuis 0 s, 120 s) et « Les Parfaits » 1080p H.264 à 7,2 Mb/s.
+
+| Chaîne | 4K motif | 4K film | 1080p motif | 1080p film | Borne | Watts repos → travail (motif / film) | Part du processeur (motif / film) |
+|---|---|---|---|---|---|---|---|
+| RTX 3050 | 8 (1,56×) | 8 (1,76×) | 8 (2,13×) | 8 (2,14×) | 8 sessions NVENC | 17,6 → 58,7 / 15,6 → 59,8 | 0,75 / 0,93 |
+| Vega | **1** (2,73×) | **2** (1,98×) | **6** (1,22×) | **8** (1,27×) | décodeur | 6 → 28,2 / 12,8 → 38 | 0,16 / 0,32 |
+| Processeur | 2 (1,51×) | 2 (1,35×) | 3 (2,83×) | 3 (1,48×) | processeur | RAPL 2,6 → 49,9 / 3,2 → 48,6 | 0,96 / 0,98 |
+
+- **Durée :** 86 s avec le motif, 218 s avec les films. Il faut y ajouter 45,2 s de détection : son délai est atteint, car les tons CUDA ne sont pas détectés et Vulkan manque à cette construction, donc les tons de la Vega passent par le processeur.
+- **Estimations, motif / films :**
+
+  | Mode | 4K | 1080p | Watts au travail (motif / films) |
+  |---|---|---|---|
+  | éco | 1 / 3 | 7 / 10 | 28,2 / 38 |
+  | équilibré | 12 / 12 | 12 / 12 | 58,7 / 59,8 |
+  | max | 15 / 17 | 22 / 25 | 136,8 / 146,4 |
+- **Face au banc long :**
+  - La RTX y servait 12 spectateurs sur 8 places, avec rendu des places : c'est l'estimation équilibrée des deux bancs.
+  - Le processeur y tenait Interstellar à 2 (1,32×) : 2 ici.
+  - La Vega y tenait Interstellar à 4, mais à 1,01×, donc moins de 1,2×. Le banc rapide en donne 1 ou 2. Le 1 du motif, avec une vitesse seule de 2,73×, n'est pas expliqué. Les tons sur le processeur (pas de Vulkan) sont la piste ; il faut refaire ce banc avec une construction qui a Vulkan.
+
+**Le N100** (machine du collègue, Intel N100 ×4, iGPU par VA-API, i915, noyau 7.0.0-44). Notre FFmpeg `ff-head` (9.1-protoflix du 2026-11-30, pilote VA `protoflix`). Films : les extraits de 2 min de `banc-films`, Interstellar 4K HDR10 à 5,4 Mb/s et « Les Parfaits » 1080p à 7,2 Mb/s, depuis 0 s. Aucun autre banc ne tournait (charge 0,01 avant).
+
+| Chaîne | 4K motif | 4K film | 1080p motif | 1080p film | Borne | Part du processeur (motif / film) |
+|---|---|---|---|---|---|---|
+| iGPU | **3** (1,46×) | **4** (1,44×) | **5** (1,33×) | **6** (1,38×) | décodeur | 0,16 / 0,20 |
+| Processeur | 1 (1,68×) | 1 (1,65×) | 1 (3,02×) | 1 (1,52×) | processeur | 0,93 / 0,93 |
+
+- **Durée :** détection 1,2 s ; banc 64 s avec le motif, 198 s avec les films.
+- **Watts :** non lus. RAPL n'est lisible que par root, et le compte du banc ne l'est pas.
+- **Estimations, motif / films :** équilibré 4 / 5 en 4K et 6 / 8 en 1080p ; max 5 / 6 et 7 / 9.
+- **Face au banc long :** Interstellar y tenait 5 à 1,12×, et le serveur en garde 5 avec rendu des places. L'estimation équilibrée avec les films donne 5, et 4 avec le motif.
+- **Depuis 5ecbd73d,** une carte à moteur partagé ne rend plus ses places (prêt du N100, plus haut). L'estimation ne compte donc plus de places rendues sur l'iGPU du N100, hybrides comprises.
+
+  | Mode | 4K (motif / films) | 1080p (motif / films) |
+  |---|---|---|
+  | équilibré | 3 / 4 | 5 / 6 |
+  | max (avec le processeur) | 4 / 5 | 6 / 7 |
+
+**La tour** (Ryzen 7 5700G ×16, GTX 1080 pilote 582.78, Windows 11). Notre FFmpeg pour Windows (`C:\pfbench\bin`). Film : Interstellar 4K HDR10, la copie de 40 min, à ~4,9 Mb/s, depuis 600 s pendant 240 s. Pas de film 1080p sur la tour, donc pas de 1080p en mode film. La Vega n'est pas une chaîne du serveur sous Windows tant qu'AMF n'y est pas. Aucun FFmpeg d'une autre session ne tournait.
+
+| Chaîne | 4K motif | 4K film | 1080p motif | Borne (motif / film) | Watts repos → travail (motif / film) | Part du processeur (motif / film) |
+|---|---|---|---|---|---|---|
+| GTX 1080 | **5** + 2 hybrides (1,38×) | **8** (1,22×) | 8 (2,64×) | décodeur et sessions / sessions | 60,2 → 98 / 38,8 → 99,1 | 0,64 / 0,42 |
+| Processeur | 2 (1,56×) | 2 (1,36×) | 4 (1,95×) | processeur | non lus (pas de RAPL sous Windows) | 1 / 1 |
+
+- **Durée :** détection 12 s ; banc 93 s avec le motif, 108 s avec le film.
+- **Estimations, motif / film :** équilibré 6 / 9 en 4K ; max 11 / 11.
+- **Face au banc long :**
+  - Sans `-readrate`, 8 conversions y allaient à 1,21 à 1,22× : le film donne 8 à 1,22×.
+  - Avec rendu des places, 11 spectateurs sur 11 : c'est l'estimation max des deux bancs.
+- **Watts « au repos » trop hauts sur la 1080 :** 60,2 et 38,8 W, contre 19,3 W serveur lancé au repos (section du 2026-12-06, plus haut). La lecture suit de trop près la détection, et la carte n'est pas encore redescendue à 300 MHz. Sur la RTX du portable, l'écart ne se voit pas.
+
+### Ce qu'il faut en retenir
+
+- **Les sessions NVENC et le processeur sont mesurés pareil avec le motif et avec les films.** Sur la RTX, le nombre ne bouge pas, et sur le processeur non plus, à une place près au plus.
+- **Sur les chaînes bornées par le décodeur, le motif compte 1 à 3 places de moins que les films** : Vega, iGPU du N100, 1080 en 4K. Le motif est à 40 Mb/s en 4K et 20 Mb/s en 1080p, comme un remux de Blu-ray. Les films de nos bancs sont des copies réencodées à 5 à 7 Mb/s, et le coût du décodage HEVC suit le débit.
+- **Pas de facteur de correction.** Le motif est prudent pour une bibliothèque de remux, et juste pour elle. Corriger vers nos copies compressées promettrait des places qu'un remux ne tiendrait pas, et la qualité ne se troque pas.
+- **Le banc borne le mode personnalisé.** Pour chaque chaîne, il garde `MaxPlaces` : le plus de conversions qu'elle a tenues ensemble à 1,2× ou plus, quelle que soit la source, hybrides comprises, et jamais plus de 8 sur une carte Nvidia grand public. Ici :
+
+  | Machine | Carte | Processeur |
+  |---|---|---|
+  | portable (motif) | RTX 8, Vega 6 | 3 |
+  | N100 (motif) | iGPU 5 | 1 |
+  | tour (motif) | 1080 8 | 4 |
+
+  Les places qu'un administrateur donne à une chaîne (`MaxEncodes`) sont ramenées à ce nombre, et `Estimate` nomme les chaînes réglées au-delà (`over_measured`). Les totaux de la machine, avec ou sans hybride, rendu des places ou processeur, sont l'`Estimate` de chaque réglage.
+- **Sa durée :** 64 s sur le N100 (iGPU ~51 s avec les échantillons, processeur 13 s), 86 s sur le portable pour trois chaînes, 93 s sur la tour. Chaque essai attend la première sortie de chaque conversion, puis mesure 3 s ; il y en a jusqu'à 5 par source et par chaîne. Aller plus vite voudrait dire des fenêtres plus courtes, donc des chiffres moins sûrs : je ne l'ai pas fait.
+- **Ce qui reste à faire :** un débit d'échantillon tiré de la bibliothèque (la médiane des films 4K) serait plus juste que 40 Mb/s fixes. C'est à décider : le banc deviendrait propre à chaque bibliothèque, et son empreinte aussi.
+
 ## Reste à faire
 
 - Les suites du lot 1 de la V2 (plus haut), puis les lots suivants de `PLAN-V2.md`.
@@ -6999,5 +7123,11 @@ Rien sur le système. Seulement une variante de notre FFmpeg avec cuvid (pour `-
   - signaler en amont l'échec de `scale_d3d11` (texture 80070057) ;
   - les registres ymm rangés sur la pile par gcc pour mingw dans `tonemap_rows_avx2` (−9 % avec clang sur le filtre seul) ;
   - mesurer sur une vraie installation Linux de la tour, pas dans WSL 2.
+- Banc rapide des modes d'énergie (section du 2026-12-06) :
+  - lire les watts au repos une fois la carte redescendue, pas juste après la détection (1080 : 60 W lus, 19 W au vrai repos) ;
+  - comprendre la Vega à 1 conversion 4K avec le motif sur le portable, avec une construction qui a Vulkan ;
+  - la détection du portable atteint son délai de 45 s : les tons CUDA ne sont pas détectés avec `ffmpeg-93` ;
+  - `nvidiaChain` ne lit pas le nom ni la mémoire de la RTX avec le pilote 620 (« Nvidia », budget 0) ;
+  - décider d'un débit d'échantillon tiré de la bibliothèque plutôt que 40 Mb/s fixes.
 - ~~Le repli sur le processeur, quand une carte échoue au démarrage d'une conversion, échoue à son tour : son dossier a disparu (« chdir … no such file or directory »). Vu une fois pendant ces mesures.~~ Corrigé sur main (c2b5307b) : une course entre le nettoyage d'une lecture arrêtée ou remplacée et le repli ; le dossier est recréé, et une lecture qui n'est plus la sienne reçoit 409 au lieu de 502.
 
