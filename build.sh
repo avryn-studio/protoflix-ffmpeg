@@ -3,7 +3,7 @@
 # patches. Run on the distribution it is for, with its build dependencies:
 #   build-essential nasm pkg-config cmake meson ninja-build clang libx265-dev
 #   libzimg-dev libva-dev libdrm-dev libmp3lame-dev libvorbis-dev libssl-dev
-#   zlib1g-dev
+#   zlib1g-dev libass-dev
 #   glslang-tools
 # Chromaprint is built here, statically, with its own FFT: the distributions'
 # is linked to their FFmpeg, which brought some 80 libraries along (X11,
@@ -14,9 +14,11 @@
 # Each one is used by the server: x265 makes the HDR10 sample of the iGPU's
 # startup test, chromaprint the audio fingerprints of intros and credits,
 # zimg the HDR scaling, LAME and Vorbis music (tests). Only the parts of FFmpeg
-# the server uses are built (components.sh). libass, FreeType, Fontconfig,
-# WebP and Opus are not linked any more (2026-11-13): they served filters and
-# encoders the server does not use, and FFmpeg decodes WebP and Opus itself.
+# the server uses are built (components.sh). WebP and Opus are not linked
+# (2026-11-13): FFmpeg decodes them itself. libass came back on 2026-12-10
+# (the owner's choice, V2): styled ASS/SSA subtitles are burned in with their
+# own fonts, the MKV's attachments; it brings FreeType, FriBidi, HarfBuzz and
+# Fontconfig, the system's fonts being the fallback (fontconfig-config).
 # OpenSSL gives the https of live TV (2026-11-14). It stays the system's
 # (bundle.sh), updated by the distribution. FFmpeg takes OpenSSL 3 only with
 # --enable-version3, so the FFmpeg we ship is under the GPL version 3 (the
@@ -25,8 +27,11 @@
 # Nvidia (2026-11-14): nv-codec-headers, headers only; FFmpeg opens the
 # driver's libraries itself when a card is there (nvenc, NVDEC), so nothing
 # is linked and nothing is bundled. scale_cuda is compiled to PTX by clang
-# (--enable-cuda-llvm), without Nvidia's SDK. The 11.1 headers are the
-# oldest FFmpeg 9 takes: they run with the most drivers (470.57 and after).
+# (--enable-cuda-llvm), without Nvidia's SDK. The 13.0 headers need a 570
+# driver for NVENC (UHQ, temporal filter, lookahead level, AV1). Patch 0100
+# builds NVENC a second time on the 11.1 API, h264_nvenc11 and hevc_nvenc11,
+# which run from 470.57 on: the server takes them where the newer ones refuse
+# the driver. CUDA and NVDEC load the same functions with both (2026-12-10).
 # Vulkan (2026-11-24): Khronos' headers only, newer than Debian 12's; FFmpeg
 # opens libvulkan.so.1 itself when it runs, so nothing is linked and nothing
 # is bundled. The shaders of the Vulkan filters (scale_vulkan, ours) are
@@ -79,8 +84,11 @@ X264_SHA256=6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224
 CHROMAPRINT=1.6.2
 CHROMAPRINT_SHA256=d54ada62c16b2db396d3251ec54fc7a58909c163131a1cfcf7fa6407dbc14360
 # Taken from the release on 2026-11-14 (no published sum or signature).
-NVHEADERS=11.1.5.4
-NVHEADERS_SHA256=3651b887e2ada1d71b579b3dea22a7fda74e44919cf70dcff79b5b17fadc2078
+NVHEADERS=13.0.19.1
+NVHEADERS_SHA256=eab9d02d461035a4baded23d4f2e2834e5b17934820b79cea45baaf0c85383eb
+# Only its nvEncodeAPI.h, for the 11.1 copy of NVENC (patch 0100).
+NVLEGACY=11.1.5.4
+NVLEGACY_SHA256=3651b887e2ada1d71b579b3dea22a7fda74e44919cf70dcff79b5b17fadc2078
 # GitHub's archive of the tag (sum taken 2026-11-24).
 VKHEADERS=1.4.335
 VKHEADERS_SHA256=8ee39bee575bdccc1ecacd0bdb26f181841de35d7409a3eca468c6b622daa2f1
@@ -184,6 +192,13 @@ echo "$NVHEADERS_SHA256  $NV" | sha256sum -c - >/dev/null || { echo "empreinte i
 rm -rf "nv-codec-headers-$NVHEADERS"
 tar -xzf "$NV"
 (cd "nv-codec-headers-$NVHEADERS" && DESTDIR= make PREFIX="$DEPS" install) >nvheaders.log 2>&1 || { tail -5 nvheaders.log >&2; exit 1; }
+NVL=nv-codec-headers-$NVLEGACY.tar.gz
+[ -f "$NVL" ] || curl -fsSL --retry 5 --retry-all-errors --connect-timeout 60 -o "$NVL" "https://github.com/FFmpeg/nv-codec-headers/releases/download/n$NVLEGACY/$NVL"
+echo "$NVLEGACY_SHA256  $NVL" | sha256sum -c - >/dev/null || { echo "empreinte inattendue pour $NVL" >&2; exit 1; }
+rm -rf "nv-codec-headers-$NVLEGACY"
+tar -xzf "$NVL"
+mkdir -p "$DEPS/include/ffnvcodec11"
+cp "nv-codec-headers-$NVLEGACY/include/ffnvcodec/nvEncodeAPI.h" "$DEPS/include/ffnvcodec11/"
 # Vulkan-Headers: headers only, into $DEPS/include.
 VH=Vulkan-Headers-$VKHEADERS.tar.gz
 [ -f "$VH" ] || curl -fsSL --retry 5 --retry-all-errors --connect-timeout 60 -o "$VH" "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$VKHEADERS.tar.gz"
@@ -296,7 +311,7 @@ done
 ./configure --prefix="$PREFIX" --extra-version=protoflix $FF_CROSS \
 	--extra-cflags="-I$DEPS/include $HARDEN_CFLAGS" --extra-ldflags="-L$DEPS/lib $HARDEN_LDFLAGS" --extra-libs="-lstdc++ -lm" \
 	--enable-gpl --enable-libx264 --enable-libx265 --enable-libzimg --enable-libdav1d \
-	--enable-chromaprint --enable-libmp3lame --enable-libvorbis \
+	--enable-chromaprint --enable-libmp3lame --enable-libvorbis --enable-libass \
 	--enable-vaapi --enable-libdrm --enable-openssl --enable-zlib --enable-version3 ${INTELVA:+--enable-libvpl} \
 	--enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuda-llvm \
 	--enable-vulkan --glslc=glslangValidator \
@@ -320,7 +335,7 @@ grep -q "^CONFIG_PNG_DECODER=yes" ffbuild/config.mak || { echo "zlib absent : pa
 if [ -n "$INTELVA" ]; then
 	grep -q "^CONFIG_H264_QSV_ENCODER=yes" ffbuild/config.mak || { echo "h264_qsv non activé" >&2; exit 1; }
 fi
-for c in H264_NVENC_ENCODER HEVC_NVENC_ENCODER SCALE_CUDA_FILTER TONEMAP_PROTOFLIX_CUDA_FILTER HEVC_NVDEC_HWACCEL \
+for c in H264_NVENC_ENCODER HEVC_NVENC_ENCODER H264_NVENC11_ENCODER HEVC_NVENC11_ENCODER SCALE_CUDA_FILTER TONEMAP_PROTOFLIX_CUDA_FILTER OVERLAY_CUDA_FILTER OVERLAY_VAAPI_FILTER SUBTITLES_FILTER HEVC_NVDEC_HWACCEL \
 	HEVC_VULKAN_HWACCEL H264_VULKAN_ENCODER HEVC_VULKAN_ENCODER SCALE_VULKAN_FILTER TONEMAP_PROTOFLIX_VULKAN_FILTER; do
 	grep -q "^CONFIG_$c=yes" ffbuild/config.mak || { echo "$c non activé" >&2; exit 1; }
 done

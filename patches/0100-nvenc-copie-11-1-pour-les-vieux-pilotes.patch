@@ -1,0 +1,271 @@
+diff --git a/configure b/configure
+index bad0b06..8c13113 100755
+--- a/configure
++++ b/configure
+@@ -2152,6 +2152,7 @@ HWACCEL_AUTODETECT_LIBRARY_LIST="
+     libdrm
+     nvdec
+     nvenc
++    nvenc11
+     vaapi
+     vdpau
+     videotoolbox
+@@ -3615,6 +3616,8 @@ h264_mf_encoder_deps="mediafoundation"
+ h264_mmal_decoder_deps="mmal"
+ h264_nvenc_encoder_deps="nvenc"
+ h264_nvenc_encoder_select="atsc_a53"
++h264_nvenc11_encoder_deps="nvenc11"
++h264_nvenc11_encoder_select="atsc_a53"
+ h264_oh_decoder_deps="ohcodec"
+ h264_oh_decoder_select="h264_mp4toannexb_bsf"
+ h264_oh_encoder_deps="ohcodec"
+@@ -3640,6 +3643,8 @@ hevc_mediacodec_encoder_select="extract_extradata_bsf hevc_metadata"
+ hevc_mf_encoder_deps="mediafoundation"
+ hevc_nvenc_encoder_deps="nvenc"
+ hevc_nvenc_encoder_select="atsc_a53"
++hevc_nvenc11_encoder_deps="nvenc11"
++hevc_nvenc11_encoder_select="atsc_a53"
+ hevc_oh_decoder_deps="ohcodec"
+ hevc_oh_decoder_select="hevc_mp4toannexb_bsf"
+ hevc_oh_encoder_deps="ohcodec"
+@@ -7809,6 +7814,17 @@ if enabled nvenc; then
+     check_type "ffnvcodec/nvEncodeAPI.h" "NV_ENC_PIC_PARAMS_AV1"
+ fi
+ 
++# The 11.1 API beside the newer one (ProtoFlix): its nvEncodeAPI.h installed
++# as ffnvcodec11/nvEncodeAPI.h, for h264_nvenc11 and hevc_nvenc11.
++enabled nvenc &&
++    test_cc -I$source_path <<EOF && enable nvenc11
++#include <ffnvcodec11/nvEncodeAPI.h>
++#if NVENCAPI_MAJOR_VERSION != 11 || NVENCAPI_MINOR_VERSION != 1
++#error not the 11.1 API
++#endif
++int main(void) { return 0; }
++EOF
++
+ if enabled_any nvdec cuvid; then
+     check_type "ffnvcodec/dynlink_cuda.h ffnvcodec/dynlink_cuviddec.h" "CUVIDAV1PICPARAMS"
+ fi
+diff --git a/libavcodec/Makefile b/libavcodec/Makefile
+index f83ec44..29439c2 100644
+--- a/libavcodec/Makefile
++++ b/libavcodec/Makefile
+@@ -446,6 +446,7 @@ OBJS-$(CONFIG_H264_MEDIACODEC_ENCODER) += mediacodecenc.o
+ OBJS-$(CONFIG_H264_MF_ENCODER)         += mfenc.o mf_utils.o
+ OBJS-$(CONFIG_H264_MMAL_DECODER)       += mmaldec.o
+ OBJS-$(CONFIG_H264_NVENC_ENCODER)      += nvenc_h264.o nvenc.o
++OBJS-$(CONFIG_H264_NVENC11_ENCODER)    += nvenc11_h264.o nvenc11.o
+ OBJS-$(CONFIG_H264_OH_DECODER)         += ohcodec.o ohdec.o
+ OBJS-$(CONFIG_H264_OH_ENCODER)         += ohcodec.o ohenc.o
+ OBJS-$(CONFIG_H264_QSV_DECODER)        += qsvdec.o
+@@ -476,6 +477,7 @@ OBJS-$(CONFIG_HEVC_MEDIACODEC_DECODER) += mediacodecdec.o
+ OBJS-$(CONFIG_HEVC_MEDIACODEC_ENCODER) += mediacodecenc.o
+ OBJS-$(CONFIG_HEVC_MF_ENCODER)         += mfenc.o mf_utils.o
+ OBJS-$(CONFIG_HEVC_NVENC_ENCODER)      += nvenc_hevc.o nvenc.o
++OBJS-$(CONFIG_HEVC_NVENC11_ENCODER)    += nvenc11_hevc.o nvenc11.o
+ OBJS-$(CONFIG_HEVC_OH_DECODER)         += ohcodec.o ohdec.o
+ OBJS-$(CONFIG_HEVC_OH_ENCODER)         += ohcodec.o ohenc.o
+ OBJS-$(CONFIG_HEVC_QSV_DECODER)        += qsvdec.o
+diff --git a/libavcodec/allcodecs.c b/libavcodec/allcodecs.c
+index 7f4dfb5..2902a5f 100644
+--- a/libavcodec/allcodecs.c
++++ b/libavcodec/allcodecs.c
+@@ -878,6 +878,7 @@ extern const FFCodec ff_h264_cuvid_decoder;
+ extern const FFCodec ff_h264_d3d12va_encoder;
+ extern const FFCodec ff_h264_mf_encoder;
+ extern const FFCodec ff_h264_nvenc_encoder;
++extern const FFCodec ff_h264_nvenc11_encoder;
+ extern const FFCodec ff_h264_oh_decoder;
+ extern const FFCodec ff_h264_oh_encoder;
+ extern const FFCodec ff_h264_qsv_encoder;
+@@ -893,6 +894,7 @@ extern const FFCodec ff_hevc_mediacodec_decoder;
+ extern const FFCodec ff_hevc_mediacodec_encoder;
+ extern const FFCodec ff_hevc_mf_encoder;
+ extern const FFCodec ff_hevc_nvenc_encoder;
++extern const FFCodec ff_hevc_nvenc11_encoder;
+ extern const FFCodec ff_hevc_oh_decoder;
+ extern const FFCodec ff_hevc_oh_encoder;
+ extern const FFCodec ff_hevc_qsv_encoder;
+diff --git a/libavcodec/nvenc.h b/libavcodec/nvenc.h
+index acde2a4..d2c2bec 100644
+--- a/libavcodec/nvenc.h
++++ b/libavcodec/nvenc.h
+@@ -29,6 +29,11 @@ typedef void ID3D11Device;
+ #endif
+ 
+ #include <ffnvcodec/nvEncodeAPI.h>
++/* The copy built on the 11.1 API (nvenc11*.c) names its encoders
++ * h264_nvenc11 and hevc_nvenc11. */
++#ifndef NVENC_SUFFIX
++#define NVENC_SUFFIX ""
++#endif
+ 
+ #include "compat/cuda/dynlink_loader.h"
+ #include "libavutil/buffer.h"
+diff --git a/libavcodec/nvenc11.c b/libavcodec/nvenc11.c
+new file mode 100644
+index 0000000..e5e7265
+--- /dev/null
++++ b/libavcodec/nvenc11.c
+@@ -0,0 +1,35 @@
++/*
++ * NVENC on the 11.1 API, for drivers older than the headers FFmpeg is built
++ * with (ProtoFlix): 13.0 needs a 570 driver, 11.1 runs from 470.57 on.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/* The 11.1 header first: its guard keeps out the newer one that nvenc.h and
++ * the loader include, and its version turns the newer features off. */
++#include <ffnvcodec11/nvEncodeAPI.h>
++
++/* The shared functions of nvenc.c, renamed in this copy. */
++#define ff_nvenc_pix_fmts       ff_nvenc11_pix_fmts
++#define ff_nvenc_hw_configs     ff_nvenc11_hw_configs
++#define ff_nvenc_encode_init    ff_nvenc11_encode_init
++#define ff_nvenc_encode_close   ff_nvenc11_encode_close
++#define ff_nvenc_receive_packet ff_nvenc11_receive_packet
++#define ff_nvenc_encode_flush   ff_nvenc11_encode_flush
++#define NVENC_SUFFIX "11"
++
++#include "nvenc.c"
+diff --git a/libavcodec/nvenc11_h264.c b/libavcodec/nvenc11_h264.c
+new file mode 100644
+index 0000000..bf8d268
+--- /dev/null
++++ b/libavcodec/nvenc11_h264.c
+@@ -0,0 +1,36 @@
++/*
++ * NVENC on the 11.1 API, for drivers older than the headers FFmpeg is built
++ * with (ProtoFlix): 13.0 needs a 570 driver, 11.1 runs from 470.57 on.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/* The 11.1 header first: its guard keeps out the newer one that nvenc.h and
++ * the loader include, and its version turns the newer features off. */
++#include <ffnvcodec11/nvEncodeAPI.h>
++
++/* The shared functions of nvenc.c, renamed in this copy. */
++#define ff_nvenc_pix_fmts       ff_nvenc11_pix_fmts
++#define ff_nvenc_hw_configs     ff_nvenc11_hw_configs
++#define ff_nvenc_encode_init    ff_nvenc11_encode_init
++#define ff_nvenc_encode_close   ff_nvenc11_encode_close
++#define ff_nvenc_receive_packet ff_nvenc11_receive_packet
++#define ff_nvenc_encode_flush   ff_nvenc11_encode_flush
++#define NVENC_SUFFIX "11"
++#define ff_h264_nvenc_encoder ff_h264_nvenc11_encoder
++
++#include "nvenc_h264.c"
+diff --git a/libavcodec/nvenc11_hevc.c b/libavcodec/nvenc11_hevc.c
+new file mode 100644
+index 0000000..93f5d51
+--- /dev/null
++++ b/libavcodec/nvenc11_hevc.c
+@@ -0,0 +1,36 @@
++/*
++ * NVENC on the 11.1 API, for drivers older than the headers FFmpeg is built
++ * with (ProtoFlix): 13.0 needs a 570 driver, 11.1 runs from 470.57 on.
++ *
++ * This file is part of FFmpeg.
++ *
++ * FFmpeg is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * FFmpeg is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with FFmpeg; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
++ */
++
++/* The 11.1 header first: its guard keeps out the newer one that nvenc.h and
++ * the loader include, and its version turns the newer features off. */
++#include <ffnvcodec11/nvEncodeAPI.h>
++
++/* The shared functions of nvenc.c, renamed in this copy. */
++#define ff_nvenc_pix_fmts       ff_nvenc11_pix_fmts
++#define ff_nvenc_hw_configs     ff_nvenc11_hw_configs
++#define ff_nvenc_encode_init    ff_nvenc11_encode_init
++#define ff_nvenc_encode_close   ff_nvenc11_encode_close
++#define ff_nvenc_receive_packet ff_nvenc11_receive_packet
++#define ff_nvenc_encode_flush   ff_nvenc11_encode_flush
++#define NVENC_SUFFIX "11"
++#define ff_hevc_nvenc_encoder ff_hevc_nvenc11_encoder
++
++#include "nvenc_hevc.c"
+diff --git a/libavcodec/nvenc_h264.c b/libavcodec/nvenc_h264.c
+index 103c9a9..a39d951 100644
+--- a/libavcodec/nvenc_h264.c
++++ b/libavcodec/nvenc_h264.c
+@@ -208,14 +208,14 @@ static const FFCodecDefault defaults[] = {
+ };
+ 
+ static const AVClass h264_nvenc_class = {
+-    .class_name = "h264_nvenc",
++    .class_name = "h264_nvenc" NVENC_SUFFIX,
+     .item_name = av_default_item_name,
+     .option = options,
+     .version = LIBAVUTIL_VERSION_INT,
+ };
+ 
+ const FFCodec ff_h264_nvenc_encoder = {
+-    .p.name         = "h264_nvenc",
++    .p.name         = "h264_nvenc" NVENC_SUFFIX,
+     CODEC_LONG_NAME("NVIDIA NVENC H.264 encoder"),
+     .p.type         = AVMEDIA_TYPE_VIDEO,
+     .p.id           = AV_CODEC_ID_H264,
+diff --git a/libavcodec/nvenc_hevc.c b/libavcodec/nvenc_hevc.c
+index 94ba34c..65f5cb3 100644
+--- a/libavcodec/nvenc_hevc.c
++++ b/libavcodec/nvenc_hevc.c
+@@ -208,14 +208,14 @@ static const FFCodecDefault defaults[] = {
+ };
+ 
+ static const AVClass hevc_nvenc_class = {
+-    .class_name = "hevc_nvenc",
++    .class_name = "hevc_nvenc" NVENC_SUFFIX,
+     .item_name = av_default_item_name,
+     .option = options,
+     .version = LIBAVUTIL_VERSION_INT,
+ };
+ 
+ const FFCodec ff_hevc_nvenc_encoder = {
+-    .p.name         = "hevc_nvenc",
++    .p.name         = "hevc_nvenc" NVENC_SUFFIX,
+     CODEC_LONG_NAME("NVIDIA NVENC hevc encoder"),
+     .p.type         = AVMEDIA_TYPE_VIDEO,
+     .p.id           = AV_CODEC_ID_HEVC,

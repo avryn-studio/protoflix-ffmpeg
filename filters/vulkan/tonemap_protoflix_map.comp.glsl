@@ -43,6 +43,7 @@ layout (local_size_x_id = 253, local_size_y_id = 254, local_size_z_id = 255) in;
 #define OETF_AT    (OOTF_AT + OOTF_STEPS + 1)
 #define MODE_HLG   1
 #define MODE_DOVI  2
+#define DOVI_LUT_N 33 /* vf_tonemap_protoflix_vulkan.c's */
 
 layout (set = 0, binding = 0) uniform readonly image2D in_img[];
 layout (set = 0, binding = 1) uniform writeonly image2D out_img[];
@@ -65,6 +66,9 @@ layout (set = 0, binding = 3, scalar) readonly buffer dovi_buf {
     float d_m[9];          /* [3][3] */
     float d_off[3];
     float d_lin[9];        /* [3][3] */
+    /* The reshaped L'M'S' at DOVI_LUT_N points of each component's range,
+     * the first component fastest (DoviBuf). */
+    vec4 d_lut[];
 };
 
 layout (push_constant, scalar) uniform pushConstants {
@@ -107,40 +111,26 @@ float code10(float v)
 }
 
 /*
- * Dolby Vision profile 5, as the processor's filter (its dovi()): the codes
- * reshaped by the RPU, each component by the piece of its curve it falls in,
- * a polynomial or an MMR, then to L'M'S'.
+ * Dolby Vision profile 5: the codes reshaped by the RPU, to L'M'S', read from
+ * the frame's table (computed by the filter from the RPU's curves) with
+ * trilinear interpolation. Evaluating the curves here, each pixel took an
+ * Intel N100's render engine a third of the chain (2026-12-10).
  */
 vec3 dovi(float y, float cb, float cr)
 {
-    const float x[3] = float[3](clamp((y * 876.0 + 64.0) * (1.0 / 1024.0), d_lo[0], d_hi[0]),
-                                clamp((cb * 896.0 + 512.0) * (1.0 / 1024.0), d_lo[1], d_hi[1]),
-                                clamp((cr * 896.0 + 512.0) * (1.0 / 1024.0), d_lo[2], d_hi[2]));
-    const float t[7] = float[7](x[0], x[1], x[2], x[0] * x[1], x[0] * x[2], x[1] * x[2], x[0] * x[1] * x[2]);
-    float o[3];
-    for (int c = 0; c < 3; c++) {
-        int i = 0;
-        for (int k = 1; k < d_pieces[c]; k++)
-            i += x[c] >= d_pivot[c * 9 + k] ? 1 : 0;
-        const int at = c * 8 + i;
-        float r;
-        if (d_method[at] == 0) {
-            r = (d_poly[at * 3 + 2] * x[c] + d_poly[at * 3 + 1]) * x[c] + d_poly[at * 3];
-        } else {
-            float p[7] = t;
-            r = d_mmr_const[at];
-            for (int j = 0; j < d_mmr_order[at]; j++) {
-                for (int k = 0; k < 7; k++)
-                    r += d_mmr[(at * 3 + j) * 7 + k] * p[k];
-                for (int k = 0; k < 7; k++)
-                    p[k] *= t[k];
-            }
-        }
-        o[c] = clamp(r, 0.0, 1.0);
-    }
-    return vec3(d_m[0] * o[0] + d_m[1] * o[1] + d_m[2] * o[2] - d_off[0],
-                d_m[3] * o[0] + d_m[4] * o[1] + d_m[5] * o[2] - d_off[1],
-                d_m[6] * o[0] + d_m[7] * o[1] + d_m[8] * o[2] - d_off[2]);
+    const vec3 lo = vec3(d_lo[0], d_lo[1], d_lo[2]), hi = vec3(d_hi[0], d_hi[1], d_hi[2]);
+    const vec3 x = clamp(vec3((y * 876.0 + 64.0) * (1.0 / 1024.0),
+                              (cb * 896.0 + 512.0) * (1.0 / 1024.0),
+                              (cr * 896.0 + 512.0) * (1.0 / 1024.0)), lo, hi);
+    const vec3 f = (x - lo) / max(hi - lo, vec3(1e-6)) * float(DOVI_LUT_N - 1);
+    const ivec3 i = min(ivec3(f), ivec3(DOVI_LUT_N - 2));
+    const vec3 w = f - vec3(i);
+    const int n = DOVI_LUT_N, at = (i.z * n + i.y) * n + i.x;
+    const vec3 c00 = mix(d_lut[at].xyz,             d_lut[at + 1].xyz,             w.x);
+    const vec3 c10 = mix(d_lut[at + n].xyz,         d_lut[at + n + 1].xyz,         w.x);
+    const vec3 c01 = mix(d_lut[at + n * n].xyz,     d_lut[at + n * n + 1].xyz,     w.x);
+    const vec3 c11 = mix(d_lut[at + n * n + n].xyz, d_lut[at + n * n + n + 1].xyz, w.x);
+    return mix(mix(c00, c10, w.y), mix(c01, c11, w.y), w.z);
 }
 
 /* Normalised luma and chroma to tone-mapped linear BT.709 RGB in [0, 1]. */

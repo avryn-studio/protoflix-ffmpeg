@@ -155,7 +155,8 @@ __device__ static inline void map(float y, float cb, float cr, const float *pq, 
 __global__ void tonemap_protoflix_map(const unsigned short *ly, const unsigned short *luv, int ly_pitch, int luv_pitch,
                                       unsigned char *oy, unsigned char *ouv, int oy_pitch, int ouv_pitch,
                                       int width, int height, const float *pq, const float *hlg, const float *ootf,
-                                      const float *oetf, const DoviMap *dv, float white, int mode, int chroma, int p010)
+                                      const float *oetf, const float *noise, const DoviMap *dv, float white, int mode,
+                                      int chroma, int p010, int dither)
 {
     const int bx = blockIdx.x * blockDim.x + threadIdx.x, by = blockIdx.y * blockDim.y + threadIdx.y;
     const int x = 2 * bx, y = 2 * by;
@@ -196,7 +197,9 @@ __global__ void tonemap_protoflix_map(const unsigned short *ly, const unsigned s
         if (p010) /* 10 bits in the high bits: no rounding to 8 bits, so no banding from it */
             ((unsigned short *)(oy + py * oy_pitch))[px] = (unsigned short)((int)(64.5f + 876 * yv) << 6);
         else
-            oy[py * oy_pitch + px] = (unsigned char)(int)(16.5f + 219 * yv);
+            /* dither: the processor's noise at the same place (its put_luma),
+             * added before truncation instead of the 0.5 of rounding */
+            oy[py * oy_pitch + px] = (unsigned char)(int)((dither ? 16.0f + noise[(py & 63) * 64 + (px & 63)] : 16.5f) + 219 * yv);
         if (!chroma || !(i & 1)) {
             sr += r;
             sg += g;
@@ -212,8 +215,12 @@ __global__ void tonemap_protoflix_map(const unsigned short *ly, const unsigned s
         o[1] = (unsigned short)((int)clampf(512.5f + (896 / 1.5748f) * (mr - yl), 64, 960.99f) << 6);
     } else {
         unsigned char *o = ouv + by * ouv_pitch + 2 * bx;
-        o[0] = (unsigned char)(int)clampf(128.5f + (224 / 1.8556f) * (mb - yl), 16, 240.99f);
-        o[1] = (unsigned char)(int)clampf(128.5f + (224 / 1.5748f) * (mr - yl), 16, 240.99f);
+        /* U and V read the noise elsewhere, as the processor does, so that
+         * the three planes' noises are not the same */
+        const float nu = dither ? noise[((by + 32) & 63) * 64 + ((bx + 32) & 63)] : 0.5f;
+        const float nv = dither ? noise[((by + 16) & 63) * 64 + ((bx + 48) & 63)] : 0.5f;
+        o[0] = (unsigned char)(int)clampf((128.0f + nu) + (224 / 1.8556f) * (mb - yl), 16, 240.99f);
+        o[1] = (unsigned char)(int)clampf((128.0f + nv) + (224 / 1.5748f) * (mr - yl), 16, 240.99f);
     }
 }
 

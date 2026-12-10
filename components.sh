@@ -54,7 +54,7 @@ subrip srt ass ssa webvtt movtext dvdsub pgssub dvbsub microdvd subviewer subvie
 sami mpl2 pjs realtext stl jacosub vplayer text ccaption xsub"
 
 FF_ENCODERS="libx264 libx265 aac h264_vaapi hevc_vaapi h264_v4l2m2m hevc_v4l2m2m \
-h264_nvenc hevc_nvenc h264_vulkan hevc_vulkan h264_qsv hevc_qsv h264_amf \
+h264_nvenc hevc_nvenc h264_nvenc11 hevc_nvenc11 h264_vulkan hevc_vulkan h264_qsv hevc_qsv h264_amf \
 webvtt subrip srt ass ssa movtext dvdsub mjpeg png wrapped_avframe rawvideo ffv1 flac ac3 \
 pcm_s16le pcm_s24le pcm_f32le libmp3lame libvorbis"
 
@@ -63,9 +63,9 @@ chromaprint mp3 flac ogg rawvideo nut yuv4mpegpipe adts"
 
 FF_FILTERS="null anull copy format aformat setparams setpts asetpts \
 settb asettb setsar setdar split asplit trim atrim fps loop tile select aselect \
-scale zscale crop pad transpose hflip vflip rotate overlay yadif bwdif tinterlace fieldorder \
+ass subtitles scale zscale crop pad transpose hflip vflip rotate overlay yadif bwdif tinterlace fieldorder \
 tonemap lut3d tonemap_protoflix scale_g2d \
-hwupload hwdownload hwmap scale_vaapi procamp_vaapi tonemap_vaapi deinterlace_vaapi scale_cuda tonemap_protoflix_cuda \
+hwupload hwdownload hwmap overlay_cuda overlay_vaapi overlay_vulkan scale_vaapi procamp_vaapi tonemap_vaapi deinterlace_vaapi scale_cuda tonemap_protoflix_cuda \
 scale_vulkan tonemap_protoflix_vulkan \
 aresample alimiter volume pan amix silencedetect astats \
 showinfo signalstats metadata ametadata psnr ssim vstack hstack extractplanes lut \

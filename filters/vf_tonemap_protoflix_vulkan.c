@@ -26,9 +26,9 @@
  * memory. As tonemap_protoflix_cuda: the same curve from the same tables, and
  * the same scene peak, each frame's sample counted on the card in 1024 bins,
  * read back, and the peak smoothed here. PQ, HLG, and Dolby Vision profile 5,
- * reshaped by each frame's RPU as the processor's filter does it, its
- * coefficients sent with the frame (vf_tonemap_protoflix_dovi.h), its peak
- * the RPU's. The shaders are compiled to SPIR-V when
+ * reshaped by each frame's RPU as the processor's filter does it, through a
+ * table computed here from its curves (DoviBuf, within 58 dB of evaluating
+ * them at each pixel), its peak the RPU's. The shaders are compiled to SPIR-V when
  * FFmpeg is built (vulkan/tonemap_protoflix_*.comp.glsl).
  *
  * On a laptop's AMD iGPU (Vega, Mesa's RADV), 4K HDR10 to 1080p: the
@@ -116,6 +116,11 @@ typedef struct TonemapProtoFlixVulkanContext {
     /* Each profile 5 frame's DoviMap, in a buffer of its own: the card may
      * still read the previous frame's while this one is written. */
     AVRefStructPool *dovi_pool;
+    /* The buffer last filled, and the DoviMap it was filled from: a frame
+     * whose reshaping is the same (most of a scene's) reads it again, its
+     * table not computed twice. */
+    FFVkBuffer *dovi_last;
+    DoviMap dovi_last_map;
     /* vaapi_out: the frame written last, given on once the next one is on the
      * card, so that the card writes a frame while the decoder reads the next
      * one (waiting for each frame took 10 % of the chain on an Intel N100,
@@ -128,6 +133,71 @@ typedef struct TonemapProtoFlixVulkanContext {
     int dyn_started;
     double dyn_log, dyn_avg;
 } TonemapProtoFlixVulkanContext;
+
+/*
+ * Dolby Vision profile 5's reshaping, as a table: the reshaped L'M'S' at
+ * DOVI_LUT_N points of each component's range [lo, hi], computed here once
+ * for each new RPU and read by the card with trilinear interpolation. The
+ * curves evaluated at each pixel took an Intel N100's render engine a third
+ * of the chain's time (6 s of 30 s of 4K60 film), whether their coefficients
+ * were read from the buffer or from shared memory (2026-12-10,
+ * engine/ffmpeg/README.md). It follows the DoviMap in the same buffer, as
+ * vec4s.
+ */
+#define DOVI_LUT_N 33
+
+typedef struct DoviBuf {
+    DoviMap map;
+    float lut[DOVI_LUT_N * DOVI_LUT_N * DOVI_LUT_N][4];
+} DoviBuf;
+
+/* The shader's former dovi(), in floats: reshaped code values x (each
+ * within its [lo, hi]) to L'M'S'. */
+static void dovi_eval(const DoviMap *d, const float x[3], float out[3])
+{
+    const float t[7] = { x[0], x[1], x[2], x[0] * x[1], x[0] * x[2], x[1] * x[2], x[0] * x[1] * x[2] };
+    float o[3];
+    for (int c = 0; c < 3; c++) {
+        int i = 0;
+        for (int k = 1; k < d->pieces[c]; k++)
+            i += x[c] >= d->pivot[c][k];
+        float r;
+        if (!d->method[c][i]) {
+            r = (d->poly[c][i][2] * x[c] + d->poly[c][i][1]) * x[c] + d->poly[c][i][0];
+        } else {
+            float pw[7];
+            memcpy(pw, t, sizeof(pw));
+            r = d->mmr_const[c][i];
+            for (int j = 0; j < d->mmr_order[c][i]; j++) {
+                for (int k = 0; k < 7; k++)
+                    r += d->mmr[c][i][j][k] * pw[k];
+                for (int k = 0; k < 7; k++)
+                    pw[k] *= t[k];
+            }
+        }
+        o[c] = av_clipf(r, 0.0f, 1.0f);
+    }
+    for (int i = 0; i < 3; i++)
+        out[i] = d->m[i][0] * o[0] + d->m[i][1] * o[1] + d->m[i][2] * o[2] - d->off[i];
+}
+
+static void dovi_fill(DoviBuf *b, const DoviMap *d)
+{
+    const int n = DOVI_LUT_N;
+    b->map = *d;
+    for (int k2 = 0; k2 < n; k2++)
+        for (int k1 = 0; k1 < n; k1++)
+            for (int k0 = 0; k0 < n; k0++) {
+                const float x[3] = {
+                    d->lo[0] + (d->hi[0] - d->lo[0]) * k0 / (n - 1),
+                    d->lo[1] + (d->hi[1] - d->lo[1]) * k1 / (n - 1),
+                    d->lo[2] + (d->hi[2] - d->lo[2]) * k2 / (n - 1),
+                };
+                float *v = b->lut[(k2 * n + k1) * n + k0];
+                dovi_eval(d, x, v);
+                v[3] = 0;
+            }
+}
 
 static double pq_to_linear(double v)
 {
@@ -363,14 +433,22 @@ static int map(AVFilterContext *ctx, AVFrame *out, AVFrame *in, const DoviMap *d
     FFVkBuffer *dovi_buf = &s->tables; /* bound, not read, without profile 5 */
     int nb_bar = 0, err;
 
-    if (dovi) {
+    if (dovi && s->dovi_last && !memcmp(dovi, &s->dovi_last_map, sizeof(*dovi))) {
+        dovi_ref = av_refstruct_ref(s->dovi_last); /* the same reshaping: its table */
+        dovi_buf = dovi_ref;
+    } else if (dovi) {
         err = ff_vk_get_pooled_buffer(vkctx, &s->dovi_pool, &dovi_ref, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, NULL,
-                                      sizeof(*dovi), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                      sizeof(DoviBuf), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
         if (err < 0)
             return err;
         dovi_buf = dovi_ref;
-        memcpy(dovi_buf->mapped_mem, dovi, sizeof(*dovi));
+        dovi_fill((DoviBuf *)dovi_buf->mapped_mem, dovi);
+        /* Never written again: a buffer goes back to the pool once neither
+         * this nor an execution holds it. */
+        av_refstruct_unref(&s->dovi_last);
+        s->dovi_last = av_refstruct_ref(dovi_ref);
+        s->dovi_last_map = *dovi;
     }
     if ((err = ff_vk_exec_start(vkctx, exec)) < 0) {
         av_refstruct_unref(&dovi_ref);
@@ -382,7 +460,7 @@ static int map(AVFilterContext *ctx, AVFrame *out, AVFrame *in, const DoviMap *d
         ff_vk_exec_move_dep_refstruct(vkctx, exec, &dovi_ref);
     }
     RET(start(ctx, exec, &s->map, in, bar, &nb_bar));
-    RET(ff_vk_shader_update_desc_buffer(vkctx, exec, &s->map, 0, 3, 0, dovi_buf, 0, dovi ? sizeof(*dovi) : dovi_buf->size,
+    RET(ff_vk_shader_update_desc_buffer(vkctx, exec, &s->map, 0, 3, 0, dovi_buf, 0, dovi ? sizeof(DoviBuf) : dovi_buf->size,
                                         VK_FORMAT_UNDEFINED));
     RET(ff_vk_exec_add_dep_frame(vkctx, exec, out, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT));
@@ -697,6 +775,7 @@ static av_cold void uninit(AVFilterContext *ctx)
             ff_vk_unmap_buffer(vkctx, &s->hist[i], 0);
         ff_vk_free_buf(vkctx, &s->hist[i]);
     }
+    av_refstruct_unref(&s->dovi_last);
     av_refstruct_pool_uninit(&s->dovi_pool);
     ff_vk_free_buf(vkctx, &s->tables);
     ff_vk_uninit(vkctx);

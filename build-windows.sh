@@ -8,8 +8,9 @@
 # Run in MSYS2's UCRT64 shell (gcc), with:
 #   pacman -S make diffutils patch tar xz curl gnupg \
 #     mingw-w64-ucrt-x86_64-{gcc,nasm,pkgconf,cmake,meson,ninja,clang,glslang} \
-#     mingw-w64-ucrt-x86_64-{zimg,x265,libvorbis,amf-headers}
-# x265, zimg, Vorbis and AMF's headers are MSYS2's, linked statically,
+#     mingw-w64-ucrt-x86_64-{zimg,x265,libvorbis,libass,amf-headers}
+# x265, zimg, Vorbis, libass (with FreeType, FriBidi, HarfBuzz) and AMF's
+# headers are MSYS2's, linked statically,
 # as Debian's are on Linux (BUNDLED.txt names their versions). clang compiles
 # the CUDA filters to PTX only (--enable-cuda-llvm), as on Linux.
 #
@@ -36,7 +37,7 @@
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 # The pins of build.sh, the only place they are kept.
-eval "$(sed -n -E '/^(FFMPEG_COMMIT|VERSION|SHA256|KEY|DAV1D|DAV1D_SHA256|X264|X264_SHA256|CHROMAPRINT|CHROMAPRINT_SHA256|NVHEADERS|NVHEADERS_SHA256|VKHEADERS|VKHEADERS_SHA256)=/p' "$HERE/build.sh")"
+eval "$(sed -n -E '/^(FFMPEG_COMMIT|VERSION|SHA256|KEY|DAV1D|DAV1D_SHA256|X264|X264_SHA256|CHROMAPRINT|CHROMAPRINT_SHA256|NVHEADERS|NVHEADERS_SHA256|NVLEGACY|NVLEGACY_SHA256|VKHEADERS|VKHEADERS_SHA256)=/p' "$HERE/build.sh")"
 WORK=${1:?usage: build-windows.sh <work folder> <install prefix>}
 PREFIX=${2:?usage: build-windows.sh <work folder> <install prefix>}
 JOBS=${JOBS:-$(nproc)}
@@ -112,6 +113,13 @@ fetch "$NV" "https://github.com/FFmpeg/nv-codec-headers/releases/download/n$NVHE
 rm -rf "nv-codec-headers-$NVHEADERS"
 tar -xzf "$NV"
 (cd "nv-codec-headers-$NVHEADERS" && make PREFIX="$DEPS" install) >nvheaders.log 2>&1 || { tail -5 nvheaders.log >&2; exit 1; }
+# The 11.1 API beside it, for h264_nvenc11 and hevc_nvenc11 (patch 0100).
+NVL=nv-codec-headers-$NVLEGACY.tar.gz
+fetch "$NVL" "https://github.com/FFmpeg/nv-codec-headers/releases/download/n$NVLEGACY/$NVL" "$NVLEGACY_SHA256"
+rm -rf "nv-codec-headers-$NVLEGACY"
+tar -xzf "$NVL"
+mkdir -p "$DEPS/include/ffnvcodec11"
+cp "nv-codec-headers-$NVLEGACY/include/ffnvcodec/nvEncodeAPI.h" "$DEPS/include/ffnvcodec11/"
 
 fetch "$VH" "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$VKHEADERS.tar.gz" "$VKHEADERS_SHA256"
 rm -rf "Vulkan-Headers-$VKHEADERS"
@@ -160,7 +168,7 @@ FF_ENCODERS="$FF_ENCODERS hevc_amf"
 	--extra-ldflags="-static -L$DEPS/lib $HARDEN_LDFLAGS ${OPT_CFLAGS}" --extra-libs="$STDCXX -lm" \
 	--disable-autodetect --enable-w32threads \
 	--enable-gpl --enable-version3 --enable-libx264 --enable-libx265 --enable-libzimg --enable-libdav1d \
-	--enable-chromaprint --enable-libmp3lame --enable-libvorbis --enable-zlib --enable-schannel \
+	--enable-chromaprint --enable-libmp3lame --enable-libvorbis --enable-libass --enable-zlib --enable-schannel \
 	--enable-d3d11va --enable-d3d12va --enable-dxva2 --enable-amf \
 	--enable-ffnvcodec --enable-nvenc --enable-nvdec --enable-cuda-llvm \
 	--enable-vulkan --glslc=glslangValidator \
@@ -171,8 +179,8 @@ FF_ENCODERS="$FF_ENCODERS hevc_amf"
 # because they are unknown: only an unknown name stops the build.
 if grep -iE "unknown option" configure.log >&2; then exit 1; fi
 if grep -iE "did not match anything" configure.log | grep -vE "v4l2m2m|vaapi|qsv|g2d|bigocean" >&2; then exit 1; fi
-for c in TONEMAP_PROTOFLIX_FILTER HTTPS_PROTOCOL PNG_DECODER H264_NVENC_ENCODER HEVC_NVENC_ENCODER SCALE_CUDA_FILTER \
-	TONEMAP_PROTOFLIX_CUDA_FILTER HEVC_NVDEC_HWACCEL HEVC_D3D11VA_HWACCEL HEVC_D3D12VA_HWACCEL H264_AMF_ENCODER HEVC_AMF_ENCODER \
+for c in TONEMAP_PROTOFLIX_FILTER HTTPS_PROTOCOL PNG_DECODER H264_NVENC_ENCODER HEVC_NVENC_ENCODER H264_NVENC11_ENCODER HEVC_NVENC11_ENCODER SCALE_CUDA_FILTER \
+	TONEMAP_PROTOFLIX_CUDA_FILTER OVERLAY_CUDA_FILTER SUBTITLES_FILTER HEVC_NVDEC_HWACCEL HEVC_D3D11VA_HWACCEL HEVC_D3D12VA_HWACCEL H264_AMF_ENCODER HEVC_AMF_ENCODER \
 	HEVC_VULKAN_HWACCEL SCALE_VULKAN_FILTER TONEMAP_PROTOFLIX_VULKAN_FILTER LIBX264_ENCODER LIBDAV1D_DECODER; do
 	grep -q "^CONFIG_$c=yes" ffbuild/config.mak || { echo "$c non activé" >&2; exit 1; }
 done

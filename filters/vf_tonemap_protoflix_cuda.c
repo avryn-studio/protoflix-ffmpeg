@@ -56,6 +56,7 @@
 
 #include "cuda/load_helper.h"
 #include "vf_tonemap_protoflix_dovi.h"
+#include "vf_tonemap_protoflix_noise.h"
 
 #define PQ_STEPS   8192
 #define OETF_STEPS 65536
@@ -82,6 +83,7 @@ typedef struct TonemapProtoFlixCUDAContext {
     double built_unit;
     int chroma;            /* as the processor's filter: interpolated, sited left */
     int p010;              /* 10-bit SDR out (P010), for HEVC Main 10: no 8-bit rounding (PLAN-V2.md, Q-10) */
+    int dither;            /* blue noise before the 8-bit truncation, as the processor's filter (Q-11 on NVENC) */
 
     AVCUDADeviceContext *hwctx;
     AVBufferRef *frames_ctx;
@@ -90,7 +92,7 @@ typedef struct TonemapProtoFlixCUDAContext {
     /* The tables, then two histograms, in one allocation. Each histogram
      * follows an 8-byte slot (d_sum) that held the sum of the codes before
      * the processor read it from the bins: kept, the offsets stay as they were. */
-    CUdeviceptr d_mem, d_pq, d_hlg, d_ootf, d_oetf, d_hist[2], d_sum[2], d_dovi;
+    CUdeviceptr d_mem, d_pq, d_hlg, d_ootf, d_oetf, d_noise, d_hist[2], d_sum[2], d_dovi;
     DoviMap dovi;          /* this frame's, profile 5: copied to d_dovi */
     /* The measure still running on the card, read with the next frame
      * (PLAN-V2.md, D3: it waited for the card at every frame, 2026-12-01).
@@ -175,7 +177,8 @@ static int upload_tables(AVFilterContext *ctx)
     TonemapProtoFlixCUDAContext *s = ctx->priv;
     CudaFunctions *cu = s->hwctx->internal->cuda_dl;
     const size_t npq = PQ_STEPS + 1, nootf = OOTF_STEPS + 1, noetf = OETF_STEPS + 1;
-    const size_t tables = (2 * npq + nootf + noetf) * sizeof(float);
+    /* The dither's 64x64 noise last, as the processor's dtab: (rank + 0.5) / 4096. */
+    const size_t tables = (2 * npq + nootf + noetf + 64 * 64) * sizeof(float);
     const size_t meas = sizeof(unsigned long long) + 1024 * sizeof(unsigned); /* 4104: keeps 8-byte alignment */
     const size_t total = tables + 2 * meas + sizeof(DoviMap);
     float *h = av_malloc(tables);
@@ -190,6 +193,8 @@ static int upload_tables(AVFilterContext *ctx)
         h[2 * npq + i] = HLG_PEAK / 100 * pow((double)i / OOTF_STEPS, 0.2);
     for (size_t i = 0; i < noetf; i++)
         h[2 * npq + nootf + i] = pow((double)i / OETF_STEPS, 1 / 2.4);
+    for (size_t i = 0; i < 64 * 64; i++)
+        h[2 * npq + nootf + noetf + i] = (tonemap_protoflix_noise[i] + 0.5f) / 4096;
     ret = CHECK_CU(cu->cuMemAlloc(&s->d_mem, total));
     if (ret >= 0)
         ret = CHECK_CU(cu->cuMemcpyHtoD(s->d_mem, h, tables));
@@ -200,8 +205,9 @@ static int upload_tables(AVFilterContext *ctx)
     s->d_hlg = s->d_pq + npq * sizeof(float);
     s->d_ootf = s->d_hlg + npq * sizeof(float);
     s->d_oetf = s->d_ootf + nootf * sizeof(float);
+    s->d_noise = s->d_oetf + noetf * sizeof(float);
     for (int i = 0; i < 2; i++) {
-        s->d_sum[i] = s->d_mem + tables + i * meas; /* 8-byte aligned: the tables take 393232 bytes */
+        s->d_sum[i] = s->d_mem + tables + i * meas; /* 8-byte aligned: the tables take 409616 bytes */
         s->d_hist[i] = s->d_sum[i] + sizeof(unsigned long long);
         if ((ret = CHECK_CU(cu->cuMemHostAlloc(&s->h_meas[i], meas, 0))) < 0 ||
             (ret = CHECK_CU(cu->cuEventCreate(&s->ev[i], CU_EVENT_DISABLE_TIMING | CU_EVENT_BLOCKING_SYNC))) < 0)
@@ -426,9 +432,9 @@ static int filter_frame(AVFilterLink *link, AVFrame *in)
         goto fail;
     {
         int ly = in->linesize[0] / 2, luv = in->linesize[1] / 2, oy = out->linesize[0], ouv = out->linesize[1];
-        int w = in->width, h = in->height;
+        int w = in->width, h = in->height, dither = s->dither && !s->p010;
         void *args[] = { &in->data[0], &in->data[1], &ly, &luv, &out->data[0], &out->data[1], &oy, &ouv, &w, &h,
-                         &s->d_pq, &s->d_hlg, &s->d_ootf, &s->d_oetf, &s->d_dovi, &s->white, &mode, &s->chroma, &s->p010 };
+                         &s->d_pq, &s->d_hlg, &s->d_ootf, &s->d_oetf, &s->d_noise, &s->d_dovi, &s->white, &mode, &s->chroma, &s->p010, &dither };
         if ((ret = CHECK_CU(cu->cuLaunchKernel(s->cu_map, DIV_UP((w + 1) / 2, BLOCKX), DIV_UP((h + 1) / 2, BLOCKY), 1,
                                                BLOCKX, BLOCKY, 1, 0, s->hwctx->stream, args, NULL))) < 0)
             goto fail;
@@ -479,6 +485,7 @@ static const AVOption tonemap_protoflix_cuda_options[] = {
     { "min_peak", "the lowest scene peak, in nits", OFFSET(min_peak), AV_OPT_TYPE_DOUBLE, {.dbl = 225}, 100, 10000, FLAGS },
     { "chroma", "chroma interpolated at the input and sited left at the output (0: repeated and boxed, as before)", OFFSET(chroma), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
     { "p010", "10-bit SDR out (P010, for HEVC Main 10) instead of NV12", OFFSET(p010), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS },
+    { "dither", "blue noise instead of rounding to 8 bits, against banding (no effect with p010)", OFFSET(dither), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, FLAGS },
     { NULL }
 };
 
