@@ -29,12 +29,13 @@ This repository is a **read-only mirror** of [`engine/ffmpeg/`](https://github.c
 
 - `0001`, `0017`, `0018`: register the `tonemap_protoflix` filters. `0002`: `tonemap_vaapi` accepts HDR10 without mastering metadata.
 - `0003`–`0014`: Google Tensor (gs101, Pixel 6): V4L2 MFC codecs (10-bit, line pitch, timestamps, end of stream, HDR10 metadata), the `scale_g2d` filter and the `av1_bigocean` AV1 decoder. They build on any Linux and only act where the chip is.
-- `0015`, `0080`, `0090`: precise seeking without decoding unreferenced pictures, an adjustable frame queue, resolution switches mid-stream.
+- `0015`, `0080`, `0090`: precise seeking without decoding unreferenced pictures, an adjustable frame queue, resolution switches mid-stream. `0102`, `0103`: a spare process that keeps the Nvidia card open so a seek starts sooner, and a quality switch with its own filter graph.
 - `0020`, `0091`: HLS (unbounded `hls_init_time`, a new fMP4 init segment when the encoder changes).
-- `0021`–`0035`: the AAC encoder (nmr coder) on several threads and in vectors, with identical output.
+- `0021`–`0035`, `0106`, `0107`: the AAC encoder (nmr coder) on several threads and in vectors, with identical output. `0081`: faster DTS decoding on ARM64, with identical output.
 - `0040`–`0050`: HEVC decoding (default weights, prefetched references, fewer `memset`, x86 IDCT from upstream, 10-bit NEON motion compensation).
 - `0060`–`0064`: robustness fixes found by fuzzing, and upstream fixes after 9.1.
-- `0019`, `0024`, `0070`, `0092`–`0097`: Vulkan, VAAPI interop, zscale, NVDEC and `scale_cuda`.
+- `0019`, `0024`, `0070`, `0092`–`0100`: Vulkan, VAAPI interop, zscale, NVDEC, `scale_cuda` and NVENC for older drivers. `0105`: the Vulkan decoder only holds the pictures the stream needs.
+- `0101`: V4L2 memory-to-memory buffers (cache hints).
 
 The French notes in [`README.fr.md`](README.fr.md) record every change and every measurement, with its conditions.
 

@@ -194,7 +194,10 @@ for f in ffmpeg ffprobe; do
 		case $d in
 		kernel32.dll | user32.dll | advapi32.dll | ole32.dll | oleaut32.dll | shell32.dll | bcrypt.dll | crypt32.dll | secur32.dll | \
 			ws2_32.dll | gdi32.dll | psapi.dll | shlwapi.dll | ncrypt.dll | mfplat.dll | strmiids.dll | d3d11.dll | dxgi.dll | \
+			dwrite.dll | usp10.dll | rpcrt4.dll | \
 			api-ms-win-*.dll) ;;
+		# dwrite (DirectWrite: the system's fonts), usp10 (Uniscribe) and rpcrt4:
+		# MSYS2's libass and HarfBuzz, part of Windows since Vista (2026-12-10).
 		*) echo "$f.exe dépend de $d, hors de Windows" >&2; exit 1 ;;
 		esac
 	done

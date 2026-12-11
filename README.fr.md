@@ -3507,6 +3507,13 @@ Lot 2 de la zone 13 (V2, 2026-12-10, 19:41), même machine (Zetta) et mêmes con
   - Même page, total gardé jusqu'au prochain changement du catalogue (le cas de toutes les pages après la première) : 75 ms pour les albums, 74 ms pour les artistes. Le comptage coûtait donc environ la moitié de chaque page.
   - Recherche de morceaux « love night » (20 résultats) : 54 ms avant comme après. La requête des titres d'albums par résultat est supprimée, mais elle ne pesait presque rien à côté du `LIKE`. Album « love » : 25 ms. Le `LIKE` reste, car 54 ms suffit : pas d'index de trigrammes pour les morceaux.
   - Liste de lecture de 100 morceaux pris dans 100 albums : 8,0 ms avant, 4,5 ms après, sans une requête par album.
+- **Recherche musique par trigrammes** (V2, 2026-12-11, nuit ; migration 00074, `TestMusic48k`). Mesures sur la tour (5700G), pas sur Zetta, que le réseau local de la session ne joignait plus. D'autres sessions travaillaient sur la tour en même temps, donc les maxima sont bruités ; médianes de 7 passes à chaud. La même base de 48 000 morceaux, avec l'ancien `LIKE` (seuil des trigrammes forcé hors d'atteinte), puis avec l'index.
+  - Morceaux « love night » (467 correspondances, 20 résultats) : 29,5 ms avant, 10,0 à 11,4 ms après selon les passes. Sur ce reste, l'index FTS5 seul prend 3,2 à 3,8 ms en `MATCH` sur la phrase (4,3 à 5,5 ms en `LIKE` sur la même table). Les résultats sont choisis d'abord sur des lignes étroites, puis seuls les 20 retenus reçoivent leurs fichiers et leurs flux.
+  - Morceaux « love » (9 083 correspondances) : 114 ms avant, 20 ms après. Au-delà de 2 000 correspondances, les morceaux sont lus par ordre de titre (index `media_items_track_title`) jusqu'à la page. Sans ce chemin, l'index seul donnait 135 ms : pire qu'avant, car il fallait trier toutes les correspondances.
+  - Morceaux « ght 7 » (783) : 33 ms avant, 11,6 ms après. Morceaux « nothing like it » (aucune) : 21 ms avant, 0,5 ms après.
+  - Albums « love » : 15,5 ms avant, 10,1 ms après. Avec un seul index pour les morceaux et les albums, c'était 76 ms : d'où un index par sorte.
+  - Artistes « iste 12 » : 79 ms avant, 9,0 ms après. Artistes « 12 », sous trois lettres et donc sans trigramme : 81 ms avant, 77 ms après. Ce temps est celui de la page d'artistes elle-même (79 ms sans texte), pas celui de la recherche.
+  - L'objectif de 10 ms est atteint pour les textes rares et les albums, et frôlé pour « love night ». Les textes très courants restent à 20 ms. À refaire sur Zetta, qui donnait 54 ms avant.
 - **Index des personnes** (`TestPeopleIndex50k`). 50 000 personnes. La base de la migration 70 est comparée à celle de la 71 (`people_keys`, entrées retrouvées par leur numéro).
   - 200 renommages : 56 ms chacun avant (11,2 s), 0,81 ms après (161 ms).
   - 1 000 suppressions : 83 ms chacune avant (1 min 23 s), 0,67 ms après (666 ms).
@@ -5042,6 +5049,85 @@ La chaîne processeur seulement pour l'instant : sur les cartes, le redimensionn
 
 **Pas vérifié :** hls.js, ExoPlayer/Media3 et Safari sur la playlist de FFmpeg (même forme que celle des parties, que hls.js lit sans attente) ; une petite machine (Zetta, N100) avec le code du serveur ; les cartes, qui restent sur la relance.
 
+### « Jamais de pause » : la bascule avec sa chaîne de filtres (0103), N100 (2026-12-11)
+
+**Conditions.**
+- **La machine :** le N100 du collègue, compte protoflix, 14:37-14:55 UTC. Au départ, charge 0,07 et rien de lourd. Entre deux passes, 20 s de pause seulement : la charge sur 1 min affichait encore 1,7-2,2 au lancement de chaque passe, le reste de la passe précédente.
+- **Le paquet de la session Étude :** `pause-n100.tgz`, sha256 412ea65b…, vérifié. Il contient le FFmpeg 9.1-protoflix Linux construit à l'image Debian 12 du paquet, avec 0090, 0091 et 0103, et `keepup.test` de la branche `claude/jamais-de-pause` (`TestKeepUpTrial`).
+- **Le banc :** chaîne processeur seule (`KEEPUP_CPU=1`), sur 2 cœurs de 4 (`taskset -c 2,3`). À partir de 12 s, un x264 concurrent prend les mêmes cœurs (mire 1080p, `superfast`, 2 fils, 120 s de mire). Il finit vers 50-55 s de lecture : c'est le saut de vitesse qu'on voit alors.
+- **La mesure :** 120 s jouées comme un lecteur, en temps réel. `restart=1`, la relance d'avant ; `restart=0`, la bascule dans la conversion.
+- **Les films :** en cache, lus une fois avant la première passe. La première passe de relance (à froid) est écartée. Elle donne 7,87 s de bascule et 3 attentes, 6,9 s en tout.
+- **Le palier :** chaque passe part en 1920×802 (Forrest) ou 1920×800 (Heart), et descend d'un coup en 960×400.
+
+| Film, chemin | Décision (film listé · lecture) | Bascule | Vitesse après (avec le x264) | Attentes en 2 min (la plus longue) |
+|---|---|---|---|---|
+| Forrest 4K HDR10, relance | 14,0 s · 17,7 s | 6,72 s | 0,62 pendant, puis 1,11 à 1,17× | 6, **6,4 s** (3,0) |
+| idem, 2e passe | 14,0 s · 17,9 s | 6,78 s | 0,50 pendant, puis 1,10 à 1,14× | 5, **6,7 s** (2,6) |
+| Forrest, dans la conversion (0103) | 20,0 s · 22,9 s, bascule à 18,4 s de film | **5,82 s** | 0,92 pendant, puis 1,24 à 1,33× | 7, **4,2 s** (2,6) |
+| idem, 2e passe | 18,0 s · 22,8 s, bascule à 17,5 s de film | **5,11 s** | 0,90 pendant, puis 1,10 à 1,14× | 8, **5,3 s** (2,8) |
+| Heart 4K SDR (témoin, sans tons), relance | 10,0 s · 17,5 s | 11,06 s | 0,43 pendant, puis 0,56 à 0,98× | 14, 17,3 s (6,3) |
+| Heart, dans la conversion | 8,0 s · 12,3 s, bascule à 6,2 s de film | **8,78 s** | 0,65 à 0,80×, puis 1,15× | 15, **12,6 s** (4,5) |
+
+- **Premier segment :** 2,10-2,39 s sur Forrest, 2,48-2,68 s sur Heart, pareil dans les deux chemins. Sur les deux films, la première attente (2,4-4,5 s) est celle du départ.
+- **La méthode est bien celle demandée :**
+  - relance : « never pause: the conversion does not keep up, lower size » ;
+  - bascule dans la conversion : « … lower size in the run ».
+- **Avec 0103, la bascule dans la conversion ne perd plus en HDR sur le N100 ; elle gagne.**
+  - Elle est prête 1 à 1,7 s plus tôt (5,1-5,8 s contre 6,7-6,8 s).
+  - Le lecteur attend moins en tout (4,2-5,3 s contre 6,4-6,7 s).
+  - La vitesse après la bascule est au moins égale (1,10-1,33× contre 1,10-1,17× tant que le x264 tourne, puis 1,50-1,58× des deux côtés).
+  - Les attentes sont plus nombreuses (7-8 contre 5-6), mais plus courtes : elles tombent avant la bascule, la décision venant plus tard.
+  - Sur le portable le 1er décembre, sans 0103, ce chemin tournait à 0,81-1,00× et faisait attendre 12 s contre 4-6 s. Les tons à la nouvelle taille règlent cela.
+- **Ce tableau a un biais**, expliqué ensuite par la session Étude : le x264 concurrent partait 12 s après le lancement du script, pas 12 s après le début de la lecture. La détection du matériel passe avant la lecture et prend un temps variable : le concurrent tombait donc à un moment différent d'une passe à l'autre (vitesses avant la décision de 0,50-0,62 contre 0,90-0,92). Le temps de bascule et la vitesse après restent valables, pas le total des attentes. Les deux « at » du journal ne mesurent pas la même chose, et c'est voulu : la relance donne l'endroit où la nouvelle partie reprend, la bascule dans la conversion la frontière où FFmpeg changera de taille, toujours devant le film listé. Remesuré ci-dessous.
+- **Témoin sans tons (Heart, une passe chacun) :** la bascule dans la conversion est prête 2,3 s plus tôt (8,8 contre 11,1 s), et le lecteur attend 4,7 s de moins (12,6 contre 17,3 s). Sur 2 cœurs pris par un x264, le N100 ne suit pas le décodage 4K même en 960×400 tant que le concurrent tourne (0,56-0,98×).
+- **Pas vérifié ici :** une deuxième passe de Heart, un film entier, la chaîne de la carte (laissée de côté par le banc).
+
+**Avec le concurrent à 12 s de lecture** (même jour, 14:58-15:31 UTC, paquet `pause-n100-v2.tgz`, sha256 fe003b57…, banc de bc150c5c).
+- **Le concurrent :** `KEEPUP_COMPETE_AT=12`, lancé par le banc lui-même à 12 s de lecture, sur les mêmes cœurs, jusqu'à la fin des 120 s ; `pause.sh` ne le lance plus.
+- **Les passes :** au moins 60 s entre deux, chacune lancée une fois la charge sur 1 min retombée sous 0,5 (0,07 à 0,49 au départ). Première passe de relance à froid écartée : deux bascules (1280×534 puis 960×400, 10,11 s et 7,07 s), 4 attentes, 9,7 s en tout.
+- **Le reste :** même FFmpeg, mêmes films, même chaîne processeur sur 2 cœurs.
+
+| Film, chemin | Décision (film listé · lecture) → taille | Bascule | Vitesse après | Attentes en 2 min (la plus longue) | Film joué |
+|---|---|---|---|---|---|
+| Forrest 4K HDR10, relance | 28,0 s · 28,7 s → 960×400 | 8,49 s | 1,14 à 1,29× | 3, **5,4 s** (4,8) | 114,3 s |
+| idem, 2e passe | 32,0 s · 33,7 s → 960×400 | 6,39 s | 1,14 à 1,29× | 4, **4,3 s** (2,9) | 115,4 s |
+| Forrest, dans la conversion (0103) | 28,0 s · 28,7 s → 1280×534 ; 60,0 s · 63,7 s → 960×400 | **5,61 s** ; 3,51 s | 0,91 à 0,95× ; puis 1,12 à 1,31× | 10, **2,9 s** (1,0) | 116,2 s |
+| idem, 2e passe | 30,0 s · 28,7 s → 1280×534 ; 62,0 s · 63,7 s → 960×400 | **6,32 s** ; 4,72 s | 0,89 à 0,93× ; puis 1,08 à 1,28× | 7, **3,1 s** (2,3) | 116,2 s |
+| Heart 4K SDR (témoin), relance | 24,0 s · 28,6 s → 960×400 | 10,02 s | 0,77 à 0,92× | 35, 21,3 s (4,4) | 96,1 s |
+| Heart, dans la conversion | 20,0 s · 23,5 s → 960×400 | **6,46 s** | 0,75 à 0,93× | 34, **17,9 s** (2,7) | 99,1 s |
+
+- **Avant le concurrent, les passes sont maintenant pareilles** : premier segment en 1,31-1,33 s (Forrest), 1,44-1,46 s (Heart), et 1,53-1,54× (Forrest) ou 1,27× (Heart) sur les 10 premières secondes. La ligne « competing x264 from 12 s of playback » est dans chaque passe.
+- **Forrest, HDR : la bascule dans la conversion fait encore mieux que la relance.**
+  - Attentes : 2,9-3,1 s en tout contre 4,3-5,4 s, la plus longue 1,0-2,3 s contre 2,9-4,8 s.
+  - Bascules : 3,5-6,3 s contre 6,4-8,5 s.
+  - Film joué : 116,2 s contre 114,3-115,4 s.
+  - Elle décide au même moment de la lecture (28,7 s), mais sa mesure voit la conversion plus rapide (0,89-0,95× contre 0,74-0,84×). Elle choisit donc d'abord 1280×534, qui tient presque (0,89-0,95×), puis 960×400 vers 64 s.
+  - La relance descend d'un coup en 960×400 et fait attendre plus longtemps pendant la bascule.
+- **Heart, sans tons :** sur 2 cœurs partagés jusqu'au bout avec le x264, le N100 ne suit pas le décodage 4K même en 960×400 (0,75-0,93× dans les deux chemins), d'où 34-35 attentes. La bascule dans la conversion reste devant : 6,5 s contre 10,0 s, 17,9 s d'attente contre 21,3 s, la plus longue 2,7 s contre 4,4 s.
+- Fichiers : `~/cmp/usages/logs/pause-v2` sur le N100 (sortie complète de chaque passe, `run.out`, `run.sh`).
+- Fichiers : `~/pause/logs` sur le N100 (journal complet de chaque passe, `run.out`) ; le script lancé est `pause.sh` à l'identique, plus un `tee` vers le journal complet.
+
+**La bascule lue par hls.js 1.7.4, avec le son (tour, Windows, 2026-12-11 soir).**
+- **Montage :**
+  - Le serveur lance la conversion par `Engine.Start`, avec la tour en FFmpeg 9.1 et 0103.
+  - Source : 24 s de `testsrc2` 1920×800 en 10 bits PQ (ffv1) et un `sine` 880 Hz à 48 kHz (flac).
+  - Conversion en 1280×534 avec les tons et l'AAC stéréo, puis `Resize(640, 266)`.
+  - La lecture se fait dans Chromium (le panneau navigateur de l'application) : `hls.min.js` du dossier `web/`, la playlist servie en local.
+  - Témoin : la même conversion, sans `Resize`.
+- **Les fichiers sont justes :**
+  - Les images sont toutes là, 72 + 504 = 576, comme le témoin.
+  - Après la bascule, les PTS sont ceux du témoin à l'image près (3,0833 s pour la 73ᵉ image, 7,2083 s pour la 172ᵉ).
+  - Le son ne change pas : AAC continu de 0 à 23,98 s.
+  - Le son et l'image restent donc calés : la bascule ne décale rien.
+  - Même rapport d'aspect des pixels de part et d'autre (801:800).
+- **hls.js :**
+  - La taille passe de 1282×534 à 641×266 au début du segment 3 (cc=1), sans erreur fatale.
+  - Le tampon garde un trou de 77 ms à la jonction (`0,000-2,923 3,000-24,077`) : hls.js recolle la partie suivante à partir de l'heure de la playlist.
+  - Il le saute seul : `bufferStalledError` puis `bufferSeekOverHole`, non fatals, pour un arrêt d'environ 0,1 s.
+  - Sans son (essai 0103 du midi, 1920×800 → 960×400), on voit le même trou de 84 ms (`0,083-8,083 8,167-16,167`).
+  - C'est le recollage de hls.js aux discontinuités, pas le contenu. Il est très petit à côté des 3 à 6 s de la bascule.
+- **ExoPlayer :** pas encore essayé, il faut la TV ou le téléphone.
+
 ### `chroma=1` sur Nvidia (2026-12-01, nuit)
 
 Le noyau CUDA de `tonemap_protoflix_cuda` fait maintenant comme le filtre processeur, avec l'option par défaut `chroma=1` (`chroma=0` rend l'ancien comportement). Pour chaque bloc 2×2, il lit trois lignes de chrominance et l'échantillon suivant, avec les mêmes calculs entiers que le processeur. La chrominance du bloc est celle des pixels pairs, moyennée sur les deux lignes.
@@ -5181,6 +5267,7 @@ Les mêmes gains que sur la RTX (les tons Vulkan, à 6 codes sur 1023 de ceux de
   - La chaîne du serveur, NVDEC, `scale_cuda`, nos tons CUDA avec `dither=1` puis `h264_nvenc11` `-delay 0` à 12 Mb/s, marche sur Forrest 4K HDR10.
   - libass rend un sous-titre ASS (Arial, trouvée par DirectWrite ; accents et guillemets justes).
   - Non essayé : un vrai pilote antérieur au 570 sous Windows ; la tour n'en a pas.
+  - **Corrigé après la publication de la 1.2.0 (2026-12-11, 00 h 10) :** `dwrite.dll`, `usp10.dll` et `rpcrt4.dll` ajoutées à la liste de `build-windows.sh`. Reconstruit sur la tour depuis zéro dans le même dossier (`JOBS=12`, `nice`) : **le script va au bout** (exit 0) en 20 min 26 s. Mêmes tailles de `ffmpeg.exe` et `ffprobe.exe` qu'à la passe précédente. Sur la GTX 1080 : les quatre encodeurs s'ouvrent avec les mêmes `framemd5` qu'avant, la chaîne CUDA tramée vers `h264_nvenc11` marche, et libass donne le même PNG à l'octet près.
 
 **Les nouvelles options, sur cette Ampere.** La carte accepte le filtre temporel (`-tf_level 4`, il exige `-bf 4`) en H.264 comme en HEVC, `-tune uhq` en HEVC, et `-lookahead_level`.
 - **Incompatible avec `-delay 0`** (le réglage du serveur qui économise 36 Mo de carte par conversion) : avec, le filtre temporel échoue (« Failed locking bitstream buffer ») et UHQ fait planter FFmpeg. Sans `-delay 0`, tout marche. Les images B seules (`-bf 4`) donnent le même fichier avec ou sans.
@@ -5264,6 +5351,26 @@ Face à aujourd'hui : −0,18 et −0,19 de VMAF, CAMBI 11,47 → 7,93 et 3,29 �
 **L'essai à l'œil** (`cote-a-cote-forrest.mp4` et `-interstellar.mp4`, faits sur le portable par le script de `~/pfdev/nvaveugle.sh`) : 6 scènes de 10 s (Forrest 85, 150 et 240 s ; Interstellar 50, 110 et 295 s), la chaîne exacte du serveur à 12 Mb/s, aujourd'hui contre tramé + AQ spatiale. A à gauche, B à droite, chacun en 1920 de large, tirés au hasard par scène, la clé à part ; gardés par x264 CRF 8 (les deux côtés pareil), chaque scène deux fois. Le serveur ne change pas tant que le propriétaire n'a pas regardé.
 
 **Le verdict du propriétaire (2026-12-10, soir) : « rien vu ».** Il a regardé les deux vidéos sur la TV de référence (Hyundai 4K, copiées dans `Movies`). La clé : le côté tramé était à droite pour Forrest 85 s et Interstellar 50 s, à gauche pour les quatre autres scènes. Il n'est pas sûr pour autant : « soit j'ai pas fait gaffe, soit c'est pas passé à la TV ». Second essai, le même soir : 12 paires d'images fixes en PNG, vues à 100 % sur le PC (6 scènes, à 3,3 et 7,1 s ; tramage du filtre processeur, à un niveau du CUDA). Verdict : « franchement moi je vois pas ». **Décision définitive : le serveur reste comme il est.** `dither` reste une option éteinte du filtre CUDA, comme du filtre processeur, et `-spatial-aq` n'est pas branché. Avec x264 le 1er décembre, c'est le deuxième essai à l'œil où une baisse nette de CAMBI (ici 3,3 → 0,8 sur Interstellar) ne se voit pas sur cette TV : pour les bandes en 8 bits, ne plus compter sur CAMBI seul pour décider. La vraie réponse reste le 10 bits (Q-10) pour les clients qui le lisent.
+
+### Dolby Vision 5 : la table 33³ du RPU aussi dans les tons CUDA (2026-12-11, matin)
+
+**Le changement.** La table de f9808007 (Vulkan) passe dans `vf_tonemap_protoflix_dovi.h` (`DoviBuf`, `tonemap_protoflix_dovi_fill`), commune aux deux filtres de carte. `tonemap_protoflix_cuda` la calcule sur le processeur à chaque RPU nouveau, ne l'envoie à la carte (575 Ko) que quand la remise en forme change, et son noyau la lit par interpolation trilinéaire au lieu d'évaluer à chaque pixel le polynôme ou le MMR de chaque composante. **Change la clé du cache FFmpeg des paquets.**
+
+**Mesure.** RTX 3050 du portable (pilote 620.73), au repos. Le FFmpeg de la 1.2.0 (016b31fedddd06d7, les courbes à chaque pixel) contre le nouveau, construit par `deploy/package/ffmpeg.sh`. Extrait DV5 Mystery Box (`dv5.mkv`, 3840×2160 à 59,94 i/s, 40 s, 2 400 images), mis en 1080p par `scale_cuda` Lanczos.
+- **Vitesse**, 3 passes alternées après une passe chaude :
+  - décodage, mise à l'échelle et tons, sans encodeur : 6,11 à 6,24 s contre **5,80 à 5,81 s**. Sans les tons, 5,60 s pour les deux : **les tons passent de 0,52 à 0,21 s pour 2 400 images**, 2,5 fois moins ;
+  - la chaîne entière du serveur (NVENC p3, 12 Mb/s, `-delay 0`) : 6,45 à 6,92 s contre 6,13 à 6,40 s (−5 à −8 %) ;
+  - trois conversions à la fois : 18,57 et 18,76 s contre 17,84 et 18,12 s (−3 %). Le décodeur limite.
+- **Fidélité**, dans un seul passage : les mêmes images 1080p P010 passent par les tons CUDA et par les tons exacts du processeur (`tonemap_protoflix trc=dovi`), comparées par `psnr` sur les 2 400 images. Un fichier FFV1 intermédiaire perd les métadonnées DV : à éviter.
+
+| Tons CUDA face aux tons exacts | Y | U | V | Moyenne | Pire image (luma) |
+|---|---|---|---|---|---|
+| 1.2.0, courbes à chaque pixel | 63,49 | 70,21 | 64,05 | 64,20 | 48,18 |
+| Table 33³ | 59,73 | 65,72 | 60,53 | 60,45 | 48,14 |
+
+La table coûte 3,8 dB en moyenne face à l'exact, et rien sur la pire image (la même dans les deux cas, autour de 48 dB). C'est le même écart que celui de la table Vulkan dans la porte de la 1.2.0 (60,2 → 56,9 dB). La nouvelle sortie est à 62,5 dB de l'ancienne sur les 600 premières images : une fraction de niveau sur 8 bits, invisible.
+- **Vulkan inchangé :** le code a seulement été déplacé. Mêmes `framemd5` qu'avec la 1.2.0 sur les deux cartes Vulkan du portable (iGPU AMD et RTX, 240 images de `dv5.mkv`, `scale_vulkan` puis nos tons).
+- **Non essayé :** un film dont la remise en forme change à chaque image, où la table serait recalculée et renvoyée sans cesse (le coût du calcul de la table sur le processeur reste à mesurer) ; il n'y en a pas au banc.
 
 ### DEC-5 : NVDEC sans la marge du désentrelaceur, un spectateur de plus (0092, 2026-12-01, nuit)
 
@@ -7955,7 +8062,17 @@ Conditions : Intel N100 (Ubuntu 26.04, noyau 7.0.0-44, iHD 26.3.5 du bundle, VA-
 - **Les Parfaits ne bouge pas** : son canevas a déjà la taille de l'image.
 - **Justesse** : `TestBurnInOnTheCard` passe avant et après, avec un nouveau cas (canevas 3840×2160 sur un film 1920×800 réduit en 960×400 : la boîte tombe là où la met le canevas 1080p). `TestBurnInOfRealBitmapSubtitles` (processeur, VobSub compris) passe avant et après. `go vet` et `go test ./internal/transcoding/...` passent depuis un `git archive` propre (tour, Windows).
 - **Fusionné dans main** (7096487a, par la session V2, sur un oui du propriétaire). Sur le portable, la RTX passe en premier et les tests passent. **Radeon avec le Mesa de Debian 12** (conteneur avec seulement `/dev/dri` et `mesa-va-drivers` 22.x) : l'essai `overlay_vaapi` échoue au démarrage, avec ou sans ce correctif, et la PGS reste sur le processeur. Sur l'Ubuntu du portable, Mesa plus récent, `overlay_vaapi` marche à la main. Une Radeon ne profite donc de la PGS sur la carte qu'avec un Mesa récent.
-- **Reste à vérifier** : `overlay_vaapi` qui met à l'échelle sur le Vega (Mesa) et sur d'autres puces Intel (si le pilote refuse, l'essai de démarrage renvoie au processeur, sans les gains) ; un vrai film à PGS 2160p avec beaucoup de dialogues ; l'image regardée à l'œil (seuls le PSNR et les tests de place l'ont vérifiée).
+- **Radeon : quel Mesa incruste (2026-12-11).** Conditions : portable, Vega de la Ryzen (renoir, `/dev/dri/renderD128` seul passé au conteneur), noyau 7.0.0-44, `--cpus 4` ; l'essai de démarrage refait à la main (`h264.mkv` 1280×720 fait par libx264, `scale_vaapi` à 320×180, un cadre rouge à 50 % de 640×80 envoyé en bgra, `overlay_vaapi=w=320:h=40`, `h264_vaapi`, 5 images vers `null`), avec le FFmpeg du paquet 1.2.0 (sa propre libva 2.17) ou celui de l'image Docker 1.2.0. Le serveur du paquet 1.2.0 installé dans un Debian 12 dit lui-même `overlay_card: false`.
+
+  | Mesa (radeonsi) | Où | `overlay_vaapi` |
+  |---|---|---|
+  | 22.3.6 | Debian 12 | refusé : « VAAPI driver doesn't support overlay » |
+  | 25.0.7 | Debian 12 backports, Debian 13, **notre image Docker 1.2.0** | refusé, même message |
+  | 26.1.6 | Debian 13 backports (dans l'image 1.2.0) | refusé, même message |
+  | 26.2.4 | Ubuntu 26.04 (l'hôte du portable) | **passe** |
+
+  Le pilote ne déclare le mélange de deux images qu'à partir d'un Mesa 26.2, quelque part après 26.1.6. Le serveur fait ce qu'il faut : l'essai de démarrage échoue et la PGS reste sur le processeur, sans erreur. Mais sur une Radeon, **notre image Docker n'a jamais la PGS sur la carte**, et un paquet sur Debian 12 ou 13 non plus. Le décodage, les tons et l'encodage sur la carte ne changent pas.
+- **Reste à vérifier** : `overlay_vaapi` qui met à l'échelle sur d'autres puces Intel (si le pilote refuse, l'essai de démarrage renvoie au processeur, sans les gains) ; un vrai film à PGS 2160p avec beaucoup de dialogues ; l'image regardée à l'œil (seuls le PSNR et les tests de place l'ont vérifiée).
 
 ### ASS stylés incrustés par libass
 
@@ -8138,7 +8255,42 @@ La machine pendant ce temps :
   - ProtoFlix : 6 servis à 0,1 s d'attente en tout, les suivants refusés net (503) ; éco : 5 servis sans aucune attente ;
   - Jellyfin : 4 sans attente, 4 qui hoquettent ;
   - avec les deux mêmes modes, l'idée du propriétaire (« au moins 4 ») est juste pour Jellyfin, et ProtoFlix sert 5 à 6 spectateurs propres.
-- **Pas tout à fait le même client.** Le banc ProtoFlix (`spect.py`) jouait dès le premier segment, celui-ci attend 10 s chargées. ProtoFlix n'a pas été repassé avec `jfspect.py`, faute de temps sur la machine.
+- **Pas tout à fait le même client.** Le banc ProtoFlix (`spect.py`) jouait dès le premier segment, celui-ci attend 10 s chargées. ProtoFlix n'a pas été repassé avec `jfspect.py`, faute de temps sur la machine. Fait le lendemain, ci-dessous.
+
+#### ProtoFlix avec le même client : 6 spectateurs sans arrêt (2026-12-11, 13:55-14:10)
+
+`pfspect.py` reprend les règles de lecture de `jfspect.py` sur l'API de ProtoFlix :
+- la lecture part à 10 s chargées, à 1×, avec 30 s d'avance au plus ;
+- un arrêt est compté quand la seconde suivante manque ;
+- la liste de lecture de ProtoFlix grandit pendant la conversion (EVENT) : elle est relue jusqu'à sa fin.
+
+Conditions :
+- **Le déroulé et les films :** le même que pour Jellyfin. 8 spectateurs, un toutes les 30 s (Forrest, Interstellar, Heart en alternance), 8 min chacun ; les trois films refaits 5 fois bout à bout sans réencoder (10 min 8 s).
+- **Le serveur :** jetable, construit depuis `main` d354b3e9, avec la FFmpeg de la 1.2.0 (identique à la construction du portable, vérifié le matin). Mode équilibré, réglage d'origine.
+- **Les comptes :** un administrateur de test créé par `/api/v1/setup` et 3 comptes invités, deux conversions par compte, un appareil par spectateur.
+- **Le relevé :** `mon.py` toutes les 2 s. N100 au repos au départ (charge 0,0).
+
+| Spectateur (arrivée) | Film | Premier segment | Départ de la lecture | Arrêts |
+|---|---|---|---|---|
+| 1 (0 s) | Forrest | 0,41 s | 1,7 s | **0** |
+| 2 (30 s) | Interstellar | 0,44 s | 2,1 s | **0** |
+| 3 (60 s) | Heart | 0,44 s | 2,6 s | **0** |
+| 4 (90 s) | Forrest | 0,40 s | 1,9 s | **0** |
+| 5 (120 s) | Interstellar | 0,87 s | 5,9 s | **0** |
+| 6 (150 s) | Heart | 0,68 s | 5,1 s | **0** |
+| 7 (180 s) | Forrest | refusé (503 `resources_exhausted`, en 0,03 s) | | |
+| 8 (210 s) | Interstellar | refusé (503, en 0,01 s) | | |
+
+Chaque requête de segment a pris 0,01-0,02 s au plus : chaque conversion restait devant la lecture.
+
+La machine pendant ce temps :
+- 6 FFmpeg au plus, moteur vidéo à 99 % au plus ;
+- processeur à 1,23 cœur en moyenne (1,99 au plus), contre 1,58 (1,89) pour Jellyfin ;
+- 2,0 Go de mémoire pris (MemAvailable de 9,65 à 7,68 Go), contre 6,2 Go ;
+- dossier des conversions jusqu'à 2,4 Go, contre 3,9 Go ;
+- boîtier 40 → 60 °C, contre 43 → 68 °C.
+
+**Avec le même client, ProtoFlix sert 6 spectateurs sans un arrêt et refuse net les 2 suivants. Jellyfin en sert 4 sans arrêt, et laisse hoqueter les 4 suivants** (39 à 65 arrêts, 11 à 25 s d'arrêt en 8 min). Le premier segment arrive 4 à 12 fois plus tôt chez nous (0,40-0,87 s contre 1,75-7,92 s). Fichiers : `spect-pf8.jsonl`, `mon-pf8.jsonl`, `pfspect.py`, journal du serveur, dans `~/cmp/usages/logs` sur le N100.
 - 6 des 8 journaux FFmpeg de Jellyfin ont été gardés (les deux derniers manquaient à la copie). Ils montrent la commande attendue, `-b:v 8776457` et `tonemap_vaapi` pour Interstellar, 1,24× en fin de conversion.
 
 Fichiers : `~/cmp/jfvs/logs` sur le N100 (scripts, `multi.jsonl`, commandes relevées, `qcmp.txt`, `spect-jf8.jsonl`, `mon-jf8.jsonl`, journaux des deux serveurs, journaux FFmpeg de Jellyfin), copiés sur la tour dans le dossier temporaire de la session (`n100-jellyfin`). Le reste de `~/cmp/jfvs` (serveurs, FFmpeg, copies de données, films longs, enregistrements de 30 s) est effacé, et Jellyfin est arrêté. `~/cmp` n'a pas été touché.
@@ -8330,6 +8482,251 @@ Fichiers : `~/cmp/usages/logs` sur le N100 (en plus de ceux de l'après-midi : `
   - **Fidélité de la table sur tout l'extrait** (`fidfull.sh`, 2 403 images, 40 s, sortie exacte et table comparées image par image par des tubes) : **PSNR 63,9 dB en luma (u 72,5, v 71,6), pire image 56,7 dB, aucune sous 50 dB ; SSIM 0,99976.** Invisible.
 - Constructions : `/opt/pf/formats-v2/dovi-opt` sur le portable, avec le conteneur `pf-dovi-build` gardé pour reconstruire en quelques minutes (`make` dans `/work`). Mesures : `ab.jsonl` (premier essai), `ab2.jsonl` (deuxième), `ab3.jsonl` (troisième), `ab4.jsonl` (quatrième), `dv-serveur.jsonl`, `parfaits-spect.jsonl` et `fidfull-psnr.log`, dans `~/cmp/usages/logs` sur le N100.
 
+#### N100, matin : la 1.2.0 publiée, HEVC 10 bits, ASS stylé, TV en direct (2026-12-11, 08:28-09:30)
+
+Le N100 du collègue au repos (charge 0,01-0,08 au départ), compte protoflix seul. L'archive amd64 de la 1.2.0 a été téléchargée sur le N100 depuis `updates.protoflix.club`, et sa somme est celle de `latest.json` (07401c5e…). Le serveur répond `1.2.0` / `7a43b748`. Jellyfin 12.4 et les mêmes données que la veille. Les scripts `usages.py`, `cap.py` et `prof.py` sont ceux de la veille (`usages.py` accepte maintenant les codecs du client dans `PF_VIDEO`, `prof.py` copie un dossier dans chaque copie avec `PROF_SEED`).
+
+- **La 1.2.0 contient bien la table DV5.** Sa FFmpeg et ma construction de la veille, alternées 3 fois sur la commande DV5 : 16,29-16,31 s contre 16,28-16,33 s (1,84×), images identiques au chiffre près (PSNR face à la sortie exacte : 68,19 dB en luma, pire image 58,45 dB, pour l'une comme pour l'autre). Par le vrai serveur 1.2.0 : premier segment en **0,87-0,90 s**, 30 s en **15,37 s (1,95×)**, comme la veille. Un premier passage à 18,2 s (1,65×) avait tourné avec l'ancienne FFmpeg, laissée liée par le script de comparaison. Il est écarté.
+- **PGS par la 1.2.0** : les commandes relevées sont les mêmes que la veille (mêmes arguments, au chemin de FFmpeg près). Les Parfaits : 10 spectateurs à 1,015-1,018×, 11 à 0,921×. Heart : 7 à 0,997-1,009×, 8 à 0,875×. Ce matin, Heart à 7 donnait 1,005-1,006× avec l'ancienne FFmpeg et 1,009× avec la 1.2.0, alternées. C'est donc la machine, un peu moins rapide que la veille (1,034×), pas la version. Jellyfin à 7, le même matin : 0,948-0,963×. **Toujours 10 contre 9 et 7 contre 6.**
+- **HDR vers SDR en HEVC 10 bits** (nouveau en 1.2.0), Forrest 4K HDR10 vers 1080p :
+  - client H.264 : `tonemap_protoflix_vulkan` puis `h264_qsv`, 30 s en 3,67-3,68 s par le serveur ;
+  - client qui annonce le HEVC 8 et 10 bits : `tonemap_protoflix_vulkan=…:p010=1` puis `hevc_vaapi -profile:v main10`, 4,17-4,18 s ;
+  - même processeur (4,1-4,2 s), premier segment à 0,37-0,40 s pour les deux.
+
+| n | H.264 8 bits | HEVC 10 bits |
+|---|---|---|
+| 1 | 4,08 s (7,3×) · vidéo 3,68 s | 4,59 s (6,5×) · vidéo 4,23 s |
+| 6 | 1,291× · 25,5 s de processeur | **1,131×** · 44,6 s |
+| **7** | **1,099-1,102×** · 29 s · 2,4 Go | 0,965-0,966× · 58 s · 2,9 Go |
+| 8 | 0,953× | 0,840× · 74 s |
+| 10 | 0,757× | 0,661× · 101 s |
+
+  **7 spectateurs en H.264, 6 en HEVC 10 bits.** L'encodeur HEVC prend 15 % de plus au moteur vidéo, environ 0,5 ms de plus par mégapixel de sortie que le H.264 de QSV. Son processeur monte aussi bien plus vite (58 s contre 29 s à 7). Le serveur compte une sortie HEVC comme « non mesurée », au moins un cinquième de la carte (`n100Cost`). Il en laisse donc entrer 5 là où 6 tiennent : c'est prudent, pas faux. Réglé ensuite (même matin) : `n100EncodeHEVC10` = 1,72 + 0,50 = 2,22 ms par mégapixel de sortie, pour le HEVC Main 10 après les tons de la carte en 10 bits seulement. Le modèle donne 6 Forrest (27,1 s pour 30 s, un 7e à 31,7 s) et 4 Interstellar, jamais plus qu'en H.264. Les autres sorties HEVC restent « non mesurées ». Vérifié sur le N100 avec un serveur jetable de cette branche (données vides, administrateur de test, 4 comptes invités, un appareil par lecture, `hyb2.py`) : 8 lectures de Forrest en HEVC 10 bits l'une après l'autre, **6 admises sur la puce et la 7e refusée** (503 `resources_exhausted`) ; en H.264, 7 admises et la 8e refusée, comme avant.
+- **ASS stylé** (l'extrait de la veille refait : Les Parfaits, `style.ass`, DejaVu Sans jointe, 60 s) :
+  - **La police jointe étiquetée `font/ttf` n'était toujours pas reconnue par la 1.2.0** : le sous-titre partait en WebVTT (`subtitle_style_lost`). FFmpeg ne connaît pas ce type MIME, ni `font/otf`, `font/sfnt` et `font/collection` (RFC 8081), et appelle la piste « unknown ». Corrigé côté serveur dans ee2b6147 : l'analyse reconnaît une police par ces types MIME, ou par son extension quand le type est absent ou générique. Analyse en version 7, ce qui fait réanalyser les fichiers. Vérifié sur le N100 avec un serveur construit depuis cette branche : l'extrait `font/ttf` est incrusté, par la même commande que l'extrait `application/x-truetype-font` (`ass=f=styled.ass:fontsdir=fonts`, mêmes arguments au débit près).
+  - Par le serveur : premier segment en 0,41-0,43 s (0,62 s à froid), 30 s en 6,69-6,70 s, 11,9-12,2 s de processeur.
+  - **Spectateurs** (commandes relevées, rejouées par `prof.py`, le dossier de la conversion recréé avec le script et la police) :
+
+| n | ProtoFlix (libass puis `h264_vaapi`) | Jellyfin (`subtitles=` puis `overlay_qsv`) |
+|---|---|---|
+| 1 | 7,01 s (4,3×) · 11,5 s de processeur · 219 Mo | 12,89 s (2,3×) · 12,8 s · 377 Mo |
+| 4 | 2,171× · 52 s | 1,779× · 58 s |
+| 6 | 1,464× · 79 s · 1,5 Go | 1,287× · 88 s · 2,3 Go |
+| 7 | | **1,116×** · 103 s · 2,8 Go · boîtier 83 °C |
+| **8** | **1,100×** · 107 s · 2,0 Go · 81 °C | 0,976× · 118 s · 3,1 Go |
+| 9 | 0,976× · 120 s | |
+| 10 | 0,876× | |
+
+  **8 spectateurs pour ProtoFlix, 7 pour Jellyfin.** Le processeur limite des deux côtés (libass), et le boîtier monte à 81-84 °C.
+- **TV en direct par la 1.2.0** (`chan.py`, une passe d'essai écartée, 2 passes) : TS, premier segment en 2,56 s contre 3,31-3,32 s pour Jellyfin ; HLS, 0,16-0,32 s contre 0,59-1,81 s. 4,5-5,3 s de processeur contre 13,3-15,5 s, 25-53 Mo contre 263-277 Mo. Comme la veille : la vidéo de la chaîne est copiée, et Jellyfin la réencode.
+- Fichiers : `rel120.jsonl`, `ab5.jsonl` et les commandes relevées (`cmd-pf-forrest-h264.json`, `cmd-pf-forrest-hevc10.json`, `cmd-pf-parfaits-ass.json`, `cmd-jf-parfaits-ass.json`), dans `~/cmp/usages/logs` sur le N100.
+
+#### N100 : Plex face à ProtoFlix, sans Plex Pass (2026-12-11, 21:13-22:20)
+
+**Conditions.**
+- **La machine :** le N100 du collègue (Ubuntu 26.04.1, noyau 7.0.0-44), compte protoflix, au repos au départ de chaque passe (charge sur 1 min sous 0,5).
+- **Plex Media Server 1.43.6.11212-fa660d0cd :**
+  - le `.deb` officiel (sha1 vérifiée contre `plex.tv/api/downloads/5.json`), extrait dans `~/plex` sans root et lancé en service utilisateur (`usg-plex`) ;
+  - **non réclamé, sans compte plex.tv, donc sans Plex Pass** ;
+  - depuis 127.0.0.1, il répond sans jeton ; le port 32400 n'est pas joignable depuis Internet (vérifié) ;
+  - réglages d'origine (`veryfast`, mémoire tampon de 60 s). Les réglages « accélération matérielle » et « mappage des tons » n'apparaissent même pas dans `/:/prefs` : ce sont des fonctions du Plex Pass.
+- **ProtoFlix :** serveur jetable de `main` (après d354b3e9), avec le FFmpeg de la 1.2.0 publiée (paquet `protoflix-1.2.0-linux-amd64.tar.gz`, sha256 07401c5e…), mode équilibré, données neuves.
+- **Le client, `usages.py` :**
+  - un navigateur qui accepte H.264 8 bits et AAC jusqu'en 1920×1080, 12 Mb/s au plus. Côté Plex, il se présente comme Plex Web sur Chrome, avec la même limite dans `X-Plex-Client-Profile-Extra`, et passe par `/video/:/transcode/universal/decision` puis `start.m3u8`, sous-titres en `burn` ;
+  - cache des fichiers vidé avant chaque demande ;
+  - « premier » : de la demande à la fin du premier segment ; « 30 s » : les 30 premières secondes, demandées aussi vite que servies.
+- **Les extraits :** les mêmes fichiers que pour Jellyfin le 10 (« Autres usages sur le N100 »), liés en dur dans la bibliothèque de chaque serveur.
+- **Passes :** une passe à froid écartée, puis 2 passes de chaque, en alternant. Écart entre les passes : 2 % au plus.
+
+| Extrait | ProtoFlix : premier · 30 s · processeur · mémoire | Plex : premier · 30 s · processeur · mémoire |
+|---|---|---|
+| Forrest 4K HDR10 | **0,38 s · 3,7 s · 4,2 s** · 369 Mo · puce (rendu 3,0 s, vidéo 3,8 s) | 1,06-1,10 s · 12,7-13,0 s · 50,5 s · 530 Mo · processeur seul |
+| Interstellar 4K HDR10 | **0,42-0,43 s · 5,1 s · 7,8 s** · 457 Mo | 1,15-1,16 s · 14,0-14,1 s · 57,5 s · 664 Mo |
+| Heart 4K SDR | **0,28-0,30 s · 3,5 s · 5,2 s** · 316 Mo | 1,26 s · 17,0 s · 70,2 s · 455 Mo |
+| AV1 4K 10 bits (10 s) | **0,35-0,37 s · 1,45 s · 1,3 s** · 414 Mo | 0,94 s · 2,75 s · 11,6 s · 592 Mo |
+| Dolby Vision 5 (30 s) | **0,87-0,88 s · 15,4 s (1,95×)** · 14,5 s · 560 Mo | **refusé** : « File is unplayable. DoVi (Profile 5) color space is not supported. » |
+| PGS, Heart 4K | **0,45 s · 4,1 s · 7,7 s** · 596 Mo | 1,45-1,46 s · 18,5 s · 74,5 s · 514 Mo |
+| PGS, Les Parfaits 1080p | **0,31-0,33 s · 2,8 s · 5,5 s** · 235 Mo | 0,60-0,61 s · 6,4 s · 24,5 s · 291 Mo |
+| ASS stylé, Les Parfaits | **0,42 s** · 6,7-6,8 s · **12,0 s · 304 Mo** | 0,55 s · **6,0 s** · 22,8 s · 280 Mo |
+
+Mémoire : le pic du service au-dessus de son repos. Le boîtier montait à 75-83 °C pendant chaque conversion de Plex (processeur plein), à 51-71 °C chez nous.
+
+**La commande de Plex** (son journal) : `Plex Transcoder` (son FFmpeg) avec `scale` puis `libx264 -preset veryfast -crf 19`, `-maxrate 10825k`, et des options de vitesse (`subme=0:me=dia:partitions=none`). Le son passe en **MP3 stéréo** (`libmp3lame`), même avec un profil qui demande de l'AAC. Les segments durent 1 s. Les PGS sont incrustés par `overlay` (canevas ramené à la taille de l'image) ; l'ASS par `inlineass`, avec la police jointe.
+
+**HDR vers SDR : Plex ne mappe pas les tons.** Sans Plex Pass, Plex réencode le HDR10 en H.264 8 bits en gardant l'étiquette BT.2020/PQ (`color_transfer=smpte2084`). Aucun navigateur ne l'affiche en HDR : sur un écran SDR, l'image sort terne et grise (regardée sur Interstellar, à 12 s). Fidélité mesurée comme le 10 (`qref.sh` : PSNR Y et SSIM Y des 30 s réellement servies, contre `~/cmp/refs`, réduite au lanczos) :
+
+| Extrait | ProtoFlix | Plex |
+|---|---|---|
+| Forrest 4K HDR10 | **38,4 dB · 0,974** · 3,6 Mb/s · luma moyenne 69,5 | 27,6 dB · 0,959 · 4,1 Mb/s · luma 68,2 |
+| Interstellar 4K HDR10 | **37,7 dB · 0,982** · 5,5 Mb/s · luma 71,7 | 21,2 dB · 0,936 · 2,7 Mb/s · luma 63,7 |
+| Heart 4K SDR | 40,5 dB · 0,977 · 12,4 Mb/s | **41,9 dB · 0,978 · 5,8 Mb/s** |
+
+Lumas moyennes des références : 69,6 (Forrest), 71,4 (Interstellar), 84,4 (Heart). Débits : vidéo seule.
+
+**Spectateurs tenus,** avec le client de Jellyfin et de ProtoFlix (`pxspect.py`, d'après `pfspect.py`) :
+- les règles de lecture : départ à 10 s chargées, lecture à 1×, 30 s d'avance au plus ;
+- un client Plex Web par spectateur ;
+- les films : les trois films refaits 5 fois bout à bout (10 min) ;
+- le déroulé : un spectateur toutes les 30 s, 8 min chacun ;
+- le relevé : `mon.py` toutes les 2 s.
+
+| Spectateurs | Premier segment | Arrêts, attente totale en 8 min | Processeur (moyenne) · boîtier |
+|---|---|---|---|
+| 2 (Forrest, Interstellar) | 1,07 · 2,23 s | **0 · 0** | 3,73 cœurs sur 4 · 49 → 86 °C |
+| 3 (+ Heart) | 1,08 · 2,09 · 3,68 s | 151 · 288 · 247 arrêts ; 66 · 106 · 185 s | 3,97 · 47 → 86 °C |
+| 4 (+ Forrest) | 1,26 · 2,19 · 3,43 · 3,90 s | 175 · 255 · 207 · 238 ; 137 · 183 · 259 · 175 s | 3,92 · 61 → 86 °C |
+
+À 3 et 4 spectateurs, certaines lectures se sont arrêtées en route : un segment n'est jamais venu en 60 s (« segment never came »). Plex ne refuse personne : il accepte chaque spectateur, et tous ralentissent ensemble.
+
+- **Sans Plex Pass, Plex tient 2 spectateurs 4K sur ce N100, ProtoFlix 6** (même client, 2026-12-11 à 13:55, « ProtoFlix avec le même client »), et ProtoFlix refuse net le 7e au lieu de faire hoqueter tout le monde. Jellyfin, avec la carte : 4.
+- **Premier segment 1,3 à 4,3 fois plus tôt chez nous, 30 s prêtes 1,9 à 4,9 fois plus tôt**, sauf l'ASS stylé : là, Plex finit ses 30 s un peu avant (6,0 contre 6,8 s), avec deux fois notre processeur.
+- **Le HDR est le vrai écart** : Plex sans abonnement envoie une image délavée (21 à 28 dB), et refuse le Dolby Vision 5.
+- **Là où Plex fait mieux : Heart en SDR, 1,4 dB au-dessus de nous à moins de la moitié du débit.** C'est x264 (`veryfast`, CRF 19) contre notre `h264_qsv` à 12 Mb/s : à la même taille, le codeur logiciel donne une meilleure image par bit, au prix de 14 fois plus de processeur. Rien à changer pour le N100, mais à garder en tête pour le mode « processeur seul ».
+- **Pas mesuré :**
+  - Plex avec Plex Pass (carte vidéo, tons) : il faut un abonnement ;
+  - ProtoFlix en processeur seul sur ces mêmes extraits : il n'y a pas d'interrupteur pour couper la carte au serveur. Le 30-11 (« premier segment sur le processeur seul ») donne une idée ;
+  - la TV en direct : chez Plex, elle exige le Plex Pass et un tuner, pas une liste M3U.
+
+**Essai de la migration depuis Plex** (pour la session « Migration depuis Plex », même Plex, non réclamé, `api_key` bidon) :
+- **L'instance :** ProtoFlix à part, sur 127.0.0.1:8199, données dans `/tmp/pf-plex` (effacées ensuite), avec les mêmes dossiers que Plex.
+- **Les états dans Plex :**
+  - vus : Forrest et Heart, épisodes 1 et 2 ;
+  - avancées : Forrest vu puis repris à 80 s, Interstellar à 61 s, Odyssée à 75 s, épisode S02E04 à 70 s ;
+  - Plex ne garde une avancée qu'au-delà de 60 s environ : rien sur les épisodes de 20-30 s ;
+  - un film corrigé et verrouillé : titre, titre d'origine, résumé et genres.
+- **Binaire dc0bb19d, 3 défauts trouvés :**
+  - les verrous n'étaient jamais lus : les éléments `Field` ne sont que dans `/library/metadata/{id}`, pas dans `/library/sections/{k}/all`, même avec `includeGuids=1` ;
+  - rien n'était écrit tant que le propriétaire n'était pas relié à la main ;
+  - la série ressortait non retrouvée (chemin vide).
+- **Binaire 837e0a27, corrigé :**
+  - correspondance : 19 éléments retrouvés par leur chemin (les 3 non retrouvés sont la section « Long » du banc, absente de ProtoFlix) ;
+  - « Administrator » relié seul à l'administrateur (`auto_by: admin`) ;
+  - premier import : progress 7, history 3, locked 4 ;
+  - second import : tout en `kept` (14) ;
+  - `plex_tv: true` : « refused », et la migration continue ;
+  - durées : aperçu et import en 0,02-0,06 s, 0,15-0,59 s avec plex.tv ;
+  - Plex n'a reçu que des GET, dont un seul `/library/metadata/…` par appel (un lot de 14 clés) ;
+  - `/accounts` d'un Plex non réclamé : un seul compte, id 1, « Administrator ».
+- **Pas faisable ici :**
+  - l'utilisateur géré : il faut un compte plex.tv ;
+  - l'ancien agent : Plex 1.43.6 ne propose plus que `tv.plex.agents.movie` et `none`, et refuse `com.plexapp.agents.imdb` ou `themoviedb` (400).
+
+Fichiers sur le N100 :
+- `~/cmp/usages` : `usages.py`, `pxspect.py`, `srv.sh`, `{pf,px}-{froid,p1,p2}.jsonl`, `spect-px{2,3,4}.jsonl`, `mon-px*.jsonl`, enregistrements `q1`, `q2` ;
+- `~/plex/mig` : réponses brutes de la migration ;
+- Plex reste installé dans `~/plex` pour la suite.
+
+#### N100 : notre AAC face à `libfdk_aac`, remesuré (2026-12-11, 22:27-22:50)
+
+**Conditions.**
+- **La machine :** N100 du collègue, compte protoflix, au repos avant chaque passe (charge sur 1 min sous 0,3, puis 2 s).
+- **Notre AAC :** le FFmpeg de la 1.2.0 publiée (sha256 du paquet 07401c5e…), avec `0021` à `0035`. `0106` (passe avant en NEON) ne joue que sur aarch64 : pour x86, ce FFmpeg est celui de `main`.
+- **`libfdk_aac` :** le FFmpeg 8.1.3-Jellyfin de `~/cmp/jfff`.
+- **Le son :** 30 s déjà décodées (PCM f32, 48 kHz), Heart (E-AC-3 5.1) et Interstellar (DTS 5.1), plus leur réduction en stéréo (`-ac 2`). Lecture d'un `.wav`, sortie `-f null`.
+- **Les débits :** 5.1 à 640 kb/s, stéréo à 192 kb/s.
+- **Les fils :**
+  - « 1 fil » : `-threads:a 1`, ce que le serveur passe quand il convertit aussi l'image ;
+  - « auto » : son choix à lui, quand seul le son est converti ;
+  - `libfdk_aac` n'a qu'un fil.
+- **Le relevé :** `/usr/bin/time`, durée et processeur (utilisateur + système), 3 passes alternées. L'écart entre passes est de 0,02 s au plus, sauf le processeur d'« auto » (±0,1 s).
+
+Durée · processeur, en secondes, pour 30 s :
+
+| Son | Notre `aac`, 1 fil | Notre `aac`, auto | `libfdk_aac` | Processeur, 1 fil / fdk |
+|---|---|---|---|---|
+| Heart 5.1, 640 kb/s | 1,47 · 1,52 | 1,00-1,02 · 2,60-2,80 | 0,99-1,00 · 1,04-1,05 | **1,46×** |
+| Interstellar 5.1, 640 kb/s | 1,42 · 1,47-1,48 | 0,98-1,02 · 2,80-2,90 | 0,81-0,83 · 0,86-0,88 | **1,70×** |
+| Heart stéréo, 192 kb/s | 0,60-0,61 · 0,63 | 0,40-0,41 · 1,01-1,04 | 0,42 · 0,44 | **1,43×** |
+| Interstellar stéréo, 192 kb/s | 0,52-0,53 · 0,54-0,55 | 0,36 · 0,91-0,93 | 0,40-0,41 · 0,42-0,43 | **1,26×** |
+
+- **Sur 1 fil, l'écart n'a pas bougé depuis le 30-11** (Heart 5.1 : 1,47 s et 1,52 s de processeur, contre 1,47 et 1,62 alors). `libfdk_aac` va 1,26 à 1,70 fois moins cher selon le son. Interstellar en 5.1 est le pire cas : fdk y va plus vite que sur Heart, nous non.
+- **En son seul (fils automatiques), nous finissons aussi vite que fdk en 5.1 et plus vite en stéréo**, mais avec 2,5 à 3,3 fois son processeur : les fils attendent en tournant (`0028`).
+**Le profil sur le N100** (même nuit, 22:57-23:00). `perf` y est fermé au compte protoflix (`perf_event_paranoid = 4`), et il n'y a ni gdb ni valgrind.
+- **L'outil :** un échantillonneur sans privilège, chargé par `LD_PRELOAD`. Chaque fil a sa minuterie de temps processeur (`CLOCK_THREAD_CPUTIME_ID`, 250 µs, signal au fil lui-même), et `SIGPROF` reste débloqué malgré le masque des fils de FFmpeg. Il relève l'adresse interrompue.
+- **Le binaire :** le même FFmpeg, construit avec symboles (`ffmpeg_g`, portable, `debian:12-slim`, `build.sh`). Mêmes framemd5 que le paquet 1.2.0, mêmes durées.
+- **Le relevé :** 3 passes par son, 1 fil, environ 1 000 échantillons par seconde.
+
+| Fonction | Heart 5.1 | Interstellar 5.1 | Heart stéréo | Interstellar stéréo |
+|---|---|---|---|---|
+| `cost_pairs_avx2` (coût des paires, `0034`) | 31,5 % | 28,2 % | 26,3 % | 28,8 % |
+| `nmr_trellis_fwd_avx2` (passe avant, `0025`) | 23,7 % | 31,4 % | 22,9 % | 22,4 % |
+| `cost_small_c` (livres 1 à 6) | 7,5 % | 4,8 % | 9,8 % | 9,0 % |
+| `ff_aac_quantize_bands_avx` | 4,0 % | 3,2 % | 4,2 % | 2,7 % |
+| `nmr_curve_job` | 2,8 % | 3,2 % | 4,0 % | 3,5 % |
+| `ff_abs_pow34_sse` | 3,0 % | 2,9 % | 2,8 % | 2,8 % |
+| Psychoacoustique (3gpp + lame) | 5,9 % | 5,1 % | 5,0 % | 6,4 % |
+
+- **Le treillis pèse 22 à 31 % sur le N100, contre 10 % sur le Ryzen du portable.** Le cœur Gracemont fait l'AVX2 en deux moitiés de 128 bits. La chaîne `min` puis mélange, d'un `k` au suivant, y coûte plus cher que la version à 4 voies.
+
+**Le treillis en SSE sur le N100 : 5 à 9 % de moins, au bit près.**
+- **L'essai :** un `ffmpeg_g` avec deux interrupteurs d'essai, qui gardent la version SSE de l'une ou l'autre fonction malgré l'AVX2 (variables d'environnement, jamais publiées). Même relevé que plus haut, 3 passes chacune.
+- **Le contrôle :** `-cpuflags -avx2` sur tout l'encodeur donne la même chose.
+
+| Son, 1 fil | AVX2 partout (1.2.0) | Paires en SSE | Treillis en SSE | Les deux en SSE |
+|---|---|---|---|---|
+| Heart 5.1 | 1,46-1,47 s | 1,46-1,47 s | **1,36 s** | 1,37 s |
+| Interstellar 5.1 | 1,42-1,43 s | 1,42-1,43 s | **1,29-1,30 s** | 1,30 s |
+| Heart stéréo | 0,60 s | 0,60-0,61 s | **0,57 s** | 0,57 s |
+| Interstellar stéréo | 0,52 s | 0,52 s | **0,49 s** | 0,49 s |
+
+- **Même framemd5 dans les quatre cas, pour chaque son :** les mêmes opérations par voie, dans le même ordre (le commentaire de `aacenc_trellis_protoflix.c` le montre).
+- **Seul le treillis gagne.** Les paires vont aussi vite en AVX2 qu'en SSE.
+- **Sur Zen, l'AVX2 reste nettement meilleur pour le treillis :** 3,6 fois le C, contre 1,4 en SSE (29-11). Le choix se fait donc par processeur.
+- **Où en est l'écart avec fdk.** Après ce gain, il passe de 1,46× à 1,36× sur Heart 5.1, et de 1,70× à 1,55× sur Interstellar 5.1, en processeur sur 1 fil.
+- **Ce qui reste :** le coût des paires (26-32 %) et le treillis, même en SSE. Il n'y a rien d'autre au-dessus de 10 %.
+
+**La branche `claude/aac-treillis-sse-atom`** (commit `1e306bfd`, en attente du oui du propriétaire).
+- **Ce qu'elle change :** sur un processeur Intel fait uniquement de petits cœurs, la passe avant prend `nmr_trellis_fwd_vec4` au lieu de la version AVX2. Le test est CPUID : la feuille 0x1A dit cœur Atom, et la feuille 7 dit que la puce n'est pas hybride (bit 15 de EDX). Ailleurs, rien ne change : Zen, cœurs Intel ordinaires, puces hybrides (un fil y passe d'un cœur à l'autre).
+- **Le test :** sa construction contre le FFmpeg de la 1.2.0, même relevé (23:04).
+
+| Son | 1.2.0, 1 fil | Branche, 1 fil | 1.2.0, auto (durée · processeur) | Branche, auto |
+|---|---|---|---|---|
+| Heart 5.1 | 1,45-1,46 s | 1,36-1,37 s | 1,00-1,02 · 2,55-2,61 s | 0,95-0,96 · 2,35-2,42 s |
+| Interstellar 5.1 | 1,41-1,42 s | 1,28-1,29 s | 0,98-1,00 · 2,68-2,83 s | 0,89-0,92 · 2,24-2,57 s |
+| Heart stéréo | 0,60 s | 0,56 s | 0,39 · 0,99-1,00 s | 0,38 · 0,90-0,94 s |
+| Interstellar stéréo | 0,51 s | 0,48-0,49 s | 0,36 · 0,90-0,92 s | 0,33-0,34 · 0,83-0,85 s |
+
+- **Mêmes framemd5 pour les quatre.** La clé du cache des paquets n'a pas à changer.
+- **Les deux vecteurs de 4 de `0106` (`vec8`), essayés en SSE sur le N100, font moins bien que `vec4`** : Heart 5.1 1,40-1,41 s, Interstellar 5.1 1,34-1,35 s. La fenêtre plus large ajoute des tours de `k` qui ne lisent que la bordure.
+- **`0106` s'applique toujours** sur le fichier modifié, avec un simple décalage de lignes.
+
+#### N100 : disques mécaniques contre SSD, avec et sans lecture anticipée (ADR 0029, étape 3, 2026-12-11, 22:40-22:55)
+
+**Conditions.**
+- **Les supports :**
+  - les deux disques WD10EZEX du collègue, 1 To en USB, montés en miroir (`md0`, RAID 1, ext4, `/srv/storage`) ;
+  - le SSD SATA du système (AirDisk 512 Go).
+- **Le serveur :** ProtoFlix de `main` du 11-12, le même que pour l'essai Plex, avec le FFmpeg 1.2.0. Il a reconnu le miroir comme disque lent.
+- **Les films**, remuxés en 10 min (5 tours de l'extrait) et copiés à l'identique sur les deux supports :
+  - Heart 4K HEVC, 1,19 Go, 15,6 Mb/s ;
+  - Parfaits 1080p H.264, 547 Mo ;
+  - Forrest 4K HDR10, 282 Mo.
+- **Avant chaque scénario :** le cache de fichiers vidé pour ces films (`posix_fadvise DONTNEED`), puis la machine au repos.
+- **Le lecteur simulé :** lecture directe (profil `androidtv@1`, `http_range`), requêtes de 2 Mio. Il lit au débit moyen du film et garde 30 s d'avance. Un saut au milieu du film (55 % du fichier) à mi-parcours.
+- **La conversion :** H.264 1080p pour le web, mesurée de la requête au premier morceau, puis à 30 s prêtes.
+- **La lecture anticipée :** par défaut (256 Mio) dans la série « avec », arrêtée (`PROTOFLIX_READAHEAD_MIB=0`) dans la série « sans ».
+- **Les disques n'ont jamais dormi :** sans root, impossible de les endormir, et le miroir du collègue les garde actifs.
+
+| Scénario | Miroir de disques, avec | Miroir, sans | SSD, avec | SSD, sans |
+|---|---|---|---|---|
+| Un lecteur, Heart : démarrage | 0,059 s | 0,063 s | 0,034 s | 0,036 s |
+| Un lecteur, Heart : saut au milieu | 0,113 s | 0,081 s | 0,027 s | 0,029 s |
+| Un lecteur : requête de 2 Mio, médiane · 95 % · pire | 0,018 · 0,022 · 0,081 s | 0,019 · 0,022 · 0,051 s | 0,011 · 0,016 · 0,051 s | 0,011 · 0,016 · 0,020 s |
+| Trois lecteurs ensemble (Heart, Parfaits, Forrest) : démarrage | 0,063-0,086 s | 0,031-0,075 s | — | — |
+| Trois lecteurs : saut | 0,058-0,088 s | 0,057-0,067 s | — | — |
+| Trois lecteurs : requête, 95 % · pire | 0,023-0,044 · 0,055-0,070 s | 0,022-0,024 · 0,043-0,057 s | — | — |
+| Conversion seule, Heart : premier morceau · 30 s prêtes | 0,311 · 3,80 s | 0,311 · 3,79 s | 0,280 · 3,76 s | 0,268 · 3,76 s |
+| Conversion pendant deux lecteurs du miroir | 0,288 · 3,78 s | (non fait) | — | — |
+| Deux lecteurs pendant la conversion : saut · pire requête | 0,062-0,066 · 0,041-0,043 s | (non fait) | — | — |
+
+- **Disques éveillés, le miroir ne gêne personne.** Le démarrage et les sauts restent sous 0,12 s, trois lecteurs ensemble aussi, et la conversion attend 0,03 s de plus que sur le SSD. Le goulot de la conversion est l'encodage, pas la lecture.
+- **La lecture anticipée ne change rien de mesurable ici.** Les écarts entre « avec » et « sans » sont du bruit d'une seule série. Un miroir de deux disques lit en parallèle, et 3 lecteurs plus une conversion restent loin de ses 150 à 250 Mo/s.
+- **Ce banc ne dit rien du disque endormi, le cas qui justifiait le tampon sur SSD** (ADR 0029 : plusieurs secondes de réveil). Arrêté après une série de chaque, à la demande du propriétaire : sans disque endormi, répéter n'apprenait rien de plus.
+- **Les arrêts de lecture du lecteur simulé ne sont pas retenus :** il en compte un au remplissage de départ dans chaque essai, SSD compris.
+- **À mesurer ailleurs :**
+  - un disque seul et endormi, sur une machine où l'on a root (`hdparm -y`) ;
+  - beaucoup plus de lecteurs ensemble.
+
 ## Reste à faire
 
 - Les suites du lot 1 de la V2 (plus haut), puis les lots suivants de `PLAN-V2.md`.
@@ -8367,3 +8764,724 @@ Le Pixel 6 a été installé par le paquet `protoflix_1.2.0-dev.143_arm64.deb`. 
 - chaîne : `hevc_v4l2m2m` → `scale_g2d` 1920 px avec mappage de tons `bt2390` → `h264_v4l2m2m` à 6 Mb/s ;
 - résultat : 240 images à 77 i/s (×3,18). Le G2D met 3,87 ms par image (5,33 ms avec l'ioctl), et le passage HDR10 → SDR se fait par son bloc HDR ;
 - aucune copie : 241 images en expbuf, 0 en swscale, et 240 images importées en dma-buf par l'encodeur.
+
+## Les unités systemd du paquet et un disque mécanique (2026-12-11)
+
+Audit V1, 10.1 et 3.8. Paquet officiel `protoflix_1.2.0_amd64.deb`, installé sur deux bancs puis retiré.
+
+### Le FFmpeg du paquet sous `MemoryDenyWriteExecute`
+
+Chaque chaîne a été lancée par `systemd-run`, avec les règles de l'unité : compte sans droits, `NoNewPrivileges`, `SystemCallFilter=@system-service`, `DevicePolicy=closed` et les `DeviceAllow` de l'unité. Une fois avec la règle, une fois sans. Les entrées sont des mires de 2 s en 1080p, SDR ou PQ BT.2020 en P010.
+
+| Machine | Chaîne | Sans la règle | Avec la règle |
+|---|---|---|---|
+| Zetta (i5-2450M, i965) | VAAPI `scale_vaapi` | marche | marche |
+| Zetta | Vulkan sur le processeur (lavapipe), `scale_vulkan` | marche, 39 i/s | **échoue** (code 255) |
+| Portable (RTX 3050, pilote 620.73.04) | `h264_nvenc` | marche | marche |
+| Portable | NVDEC → `scale_cuda` → NVENC | marche | marche |
+| Portable | `tonemap_protoflix_cuda` | marche | marche |
+| Portable | Vulkan Nvidia, `scale_vulkan` | marche | marche |
+| Portable | `tonemap_protoflix_vulkan` | marche | marche |
+
+Le serveur n'ouvre jamais lavapipe : son Vulkan est toujours celui d'une carte (`vulkan=…@dr`, et `VK_LOADER_DRIVERS_SELECT=*intel*` sur Intel). Au démarrage du paquet sur Zetta, la chaîne trouvée est la même avec ou sans la règle (`vaapi:/dev/dri/renderD128`).
+
+**La carte Nvidia était fermée par l'unité.** Avec la liste de l'unité 1.2.0 (`char-nvidia-frontend`, `char-nvidia-uvm`, `char-drm`), NVENC et CUDA échouaient, avec ou sans la règle. En cause, le pilote 620, qui nomme la carte `nvidia` dans `/proc/devices` et non plus `nvidia-frontend`. Le paquet 1.2.0 installé sur le portable ne trouvait que la carte AMD. Avec `DeviceAllow=char-nvidia rw` en complément, il trouve la chaîne `nvidia`, tons CUDA compris (`tone_filter_cuda: true`), avec `MemoryDenyWriteExecute=yes`. Les deux unités (serveur, worker) ouvrent maintenant les deux noms.
+
+`ProtectProc=invisible` en complément sur Zetta : le démarrage, les chaînes, les modules dans leur cgroup et un scan complet se passent sans souci. Il n'est pas mis dans l'unité, faute d'une conversion réelle mesurée avec.
+
+### Écrire dans une bibliothèque sous `ProtectSystem=strict`
+
+Zetta, bibliothèques sur `/srv/data` (disque mécanique), sans `ReadWritePaths=`.
+
+| Action | 1.2.0 | Corrigé |
+|---|---|---|
+| Supprimer un film du disque | 500 « Internal server error » | 409 `library_read_only`, chemin au journal |
+| Annoncer un envoi vers la bibliothèque | 409 `library_offline` (« aucun dossier n'est en ligne ») | 409 `library_read_only` |
+| Ranger un envoi reçu (arrivée ouverte, bibliothèque fermée) | 8 essais, puis « erreur du serveur » | échec `library_read_only`, sans nouvel essai |
+| Supprimer, avec `ReadWritePaths=` et le dossier au compte `protoflix` | — | 204, fichier effacé |
+
+### Disque mécanique : réconciliation, inotify et aide SMART
+
+Zetta, Debian 13, paquet 1.2.0. La bibliothèque d'essai compte 300 films, 1 200 épisodes et 5 000 pistes FLAC : 6 502 fichiers dans 1 055 dossiers, 487 Mo. Elle est sur `sdb`, un ST1000LM049 de 1 To, ordonnanceur mq-deadline. La base est sur l'autre disque. Lectures comptées dans `/proc/diskstats`, cache vidé par `drop_caches` pour le froid.
+
+| Cas | Durée | Lectures de `sdb` |
+|---|---|---|
+| Réconciliation complète des 3 bibliothèques, cache chaud | 0,86 s (scans : 16, 61 et 25 ms) | 0 |
+| La même, cache froid | 1,38 s (519, 386 et 95 ms) | 1 057, 4,2 Mio |
+| La même, disque endormi (`hdparm -y`) | 3,40 s (le premier scan : 2,2 s, dont la mise en route) | 1 092, 6,0 Mio |
+| Un fichier ajouté, cache chaud | scan fini 23,7 s après (20 s de calme attendus), 126 ms | 5, 56 Kio |
+| Un fichier ajouté, cache froid | 24,5 s après, scan de 1,1 s | 641, 4,0 Mio |
+| Un fichier ajouté, suivi pendant 4 min à froid | 2 scans de toute la source : 592 ms, puis 403 ms 2 min 30 plus tard | 641 en tout, 4,1 Mio : le second est dans le cache |
+
+Une lecture par dossier à froid, environ 1,2 ms chacune ici. Une source de 15 000 dossiers prendrait de l'ordre de 15 à 20 s à froid (extrapolé, pas mesuré). La réconciliation quotidienne réveille le disque une fois par jour.
+
+**L'aide SMART (`deploy/smart`, facultative) réveillait le disque.** `smartctl -x` sur un disque en veille le remet en route ; l'aide passe chaque heure. Avec `-n standby,0`, le disque reste en veille : passage en 2,1 s, `standby` juste après, et le rapport précédent est gardé et touché, pour que le gardien ne le dise pas périmé.
+
+**Elle faisait aussi lever de fausses alertes.** Chaque commande passée au disque par `smartctl` ou `hdparm` compte dans `device/ioerr_cnt` : +2 ou +3 par `smartctl -x`, +1 par `hdparm -C`. Le gardien lit ce compteur et a levé « nouvelles erreurs d'E/S » sur les deux disques de Zetta. L'aide écrit maintenant ce qu'elle a coûté (`<disque>.ioerr-own`, pour ce démarrage), et le gardien le retire. Essai : un passage de l'aide, disque éveillé, et le compteur vu par le gardien reste à 502, sans nouvelle alerte.
+
+## ARM : le Pixel 6 Pro en banc (2026-12-11)
+
+**Le banc.** Pixel 6 Pro (`ssh p6pro`), même puce et même Debian 13 que le Pixel 6 (noyau 7.0.6-1-gs101), 8 cœurs : 4 A55, 2 A76, 2 X1. Fréquences plafonnées par le service thermique de Pixel Server, comme sur le Pixel 6 : X1 1,83 GHz, A76 2,0 GHz, A55 1,4 GHz, gouverneur `schedutil`. Au repos, 98 % inactif : les services de la maison de l'appareil (compteur électrique, agent) prennent environ 2 %. Tout est dans `/root/pf-banc` :
+- `ffmpeg-1.2.0/` : le FFmpeg arm64 du paquet 1.2.0 (clé 016b31fedddd06d7), avec `libva.so.2` et `libva-drm.so.2` de Debian 13 copiées dans `syslib/` (le Pixel 6 Pro n'a pas `libva2`, et rien n'est installé dans le système) ;
+- `films/` : les six extraits du banc (Forrest, Heart, Interstellar, L'Odyssée HDR10 et DV8, Les Parfaits), mêmes SHA-256 que sur le portable ;
+- `head/` et les variantes d'essai : le `ffmpeg_g` d'une construction faite comme celle du paquet (`build.sh` dans `debian:12-slim`, GCC 12, croisée vers arm64, sur le portable, conteneur `pf-arm-build`), avec ses symboles. Le binaire du paquet n'en a pas.
+- `outils/ab.sh` : passes alternées, chacune lancée quand toutes les zones thermiques sont sous un seuil ; durée et processeur (`task-clock`) par passe, puis médianes.
+
+**La chaîne que choisit le serveur** (`banc_test.go`, `BANC_ARGS=1`, 1080p, FFmpeg du paquet). La puce est trouvée (`gs101`, `h264_v4l2m2m`, trois encodages à la fois). Tous les extraits 4K passent par le MFC, le G2D et l'encodeur du MFC : Forrest 5,42 fois le temps réel, Heart 4,99, Interstellar 4,05, L'Odyssée DV8 4,01, L'Odyssée HDR10 4,72. Les Parfaits ne sont pas convertis (son seul). Avec `BANC_CPU=1` (processeur seul, comme un serveur ARM sans puce vidéo), Forrest descend à 720p (`zscale` 1280×534, `tonemap_protoflix`, x264) et tient 1,38 fois le temps réel.
+
+### Où part le processeur, chaîne de la puce
+
+Interstellar, 30 s, commande exacte du serveur : 7,6 s de durée, **13,3 s de processeur** (8,6 s user, 4,6 s système). Par fil (`perf stat --per-thread`) :
+
+| Fil | Processeur pour 30 s |
+|---|---|
+| encodeur AAC 5.1 640k | 4,89 s |
+| décodeur DTS-HD MA | 2,94 s |
+| filtres (`scale_g2d`) | 2,74 s |
+| décodeur MFC | 1,27 s |
+| encodeur MFC | 0,64 s |
+| filtre du son | 0,49 s |
+| démultiplexeur | 0,20 s |
+
+Profil (`perf record -e task-clock`, tous les cœurs ; un premier profil sur l'événement `cycles` ne voyait que les A55) :
+- **AAC, 30 %** : `quantize_and_encode_band_cost_ESC` 9,4 %, `nmr_trellis_fwd_vec4` 9,2 %, `cost_small_c` 2,5 %, `UPAIR` 2,1 %, courbes 1,5 %, psychoacoustique 1,3 %.
+- **DTS-HD MA, 21 %** (tout en C, en virgule fixe) : `synth_filter_fixed` 4,8 %, `ff_dca_xll_filter_frame` 4,5 %, `imdct_half_32` 4,5 %, `get_rice_array` 4,2 %, `parse_frame_data` 1,8 %.
+- **Caches, dans le noyau, 24 %** : `__pi_dcache_clean_poc` sur le fil des filtres 15,3 %, sur le décodeur 3,3 %, sur l'encodeur 2,7 %, et `__pi_dcache_inval_poc` 2,8 %. Le gros vient de `mfc_dec_qbuf` : chaque image rendue au décodeur, un tampon 4K P010 de 12 Mo, est nettoyée du cache ligne par ligne, alors que le processeur n'y a jamais écrit (seul le G2D la lit). Le reste vient du G2D, qui projette et rend les dma-buf à chaque image. V4L2 permet de sauter ce nettoyage (`V4L2_BUF_FLAG_NO_CACHE_CLEAN`), mais le pilote MFC ne l'accepte pas : `REQBUFS` annonce les capacités 0x15 (décodeur) et 0x17 (encodeur), sans `V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS`. C'est donc au noyau de Pixel Server qu'il faudrait toucher, pas à notre FFmpeg. Le Jellyfin du Pixel paie le même prix. Fait depuis, avec `0101` : voir « Pixel : les caches du noyau dans la chaîne de la puce » plus bas.
+
+Les fils du son coûtent plus dans la chaîne que seuls : l'AAC 5.1 prend 1,66 s sur un X1, 10,2 s sur un A55, et le planificateur le pose souvent sur les petits cœurs quand la chaîne est légère.
+
+### Où part le processeur, chaîne du processeur seul
+
+Forrest, 20 s, 4K HDR10 vers 720p (`zscale`, `tonemap_protoflix dynamic=1`, x264 superfast, décodeur à 4 fils), `task-clock`, tous les cœurs :
+- **décodage HEVC 10 bits, environ 55 %** : compensation de mouvement NEON de `0050` (`uni_qpel_hv_10` 4,7 %, `put_qpel_hv_10` 3,9 %, `bi_qpel_hv_10` 3,7 %, `uni_epel_hv_10` 3,1 %...), `ff_prefetch_aarch64` 2,1 %, **forces de bord 1,43 %, `ff_hevc_hls_filter` 0,65 %**, SAO 2 %, CABAC et résidus 1,8 % ;
+- **`tonemap_rows_neon` 9,2 %** ;
+- **zimg 10,7 %** : 4K vers 1280 est un rapport 1/3, que la moitié exacte de `0070`/`0099` ne couvre pas ;
+- x264 environ 15 %, libc 4,9 %, noyau 2 %.
+
+**Gains attendus, d'après ces profils :**
+
+| Point | Où il compte | Part mesurée | Gain possible |
+|---|---|---|---|
+| Caches du MFC et du G2D (noyau) | chaîne de la puce | 24 % | jusqu'à un quart du processeur, hors de notre FFmpeg |
+| DTS en virgule fixe, NEON | films DTS-HD MA, toutes chaînes | 21 % | la moitié de ce poste, au bit près (entiers) |
+| AAC : échappement et treillis | toutes les conversions du son | 19 % | SON-2, au bit près |
+| zimg au rapport 1/3 | processeur seul, 4K vers 720p | 10,7 % | F-2, « rapport 1/3 » |
+| NEON fp16 des tons | DV5, HLG ; HDR10 sans puce | 9,2 % | une partie, sans être au bit près de x86 |
+| DEC-4 (forces de bord, `hls_filter`) | processeur seul | 2,1 % | 1 % au mieux |
+| SON-3 (vectoriseur sur l'AAC) | son | — | mesuré ci-dessous : moins de 1 % |
+
+### SON-3 : le vectoriseur sur l'AAC, écarté
+
+L'essai : `-ftree-vectorize` ajouté, sur arm64 seulement, aux options des objets de l'encodeur AAC (`aacenc`, `aaccoder`, `aacpsy`, `aacencdsp`, nos deux fichiers, `aacenc_is`, `aacenc_tns`, `psymodel`). Il passe après le `-fno-tree-vectorize` de `configure`, et c'est le dernier qui compte.
+
+**Même son à l'octet** : `framemd5` identiques dans les 9 cas (Heart 5.1 640k, Interstellar 5.1 640k, Heart stéréo 192k ; 1 fil, 2 fils, automatique).
+
+**Vitesse**, 30 s de son décodé d'avance (PCM flottant), un fil, 3 passes alternées, chacune lancée sous 48 °C, médianes, durée / processeur :
+
+| | sans | avec | écart |
+|---|---|---|---|
+| Heart 5.1 640k, un X1 | 1,664 / 1,656 s | 1,657 / 1,649 s | −0,4 % |
+| Heart 5.1 640k, un A55 | 10,247 / 10,237 s | 10,158 / 10,146 s | −0,9 % |
+| Heart stéréo 192k, un X1 | 0,649 / 0,644 s | 0,644 / 0,641 s | −0,5 % |
+| Interstellar 5.1 640k, un X1 | 1,568 / 1,561 s | 1,560 / 1,553 s | −0,5 % |
+
+**Écarté.** Le −3 % de novembre précédait le NEON de `0031` et du treillis : ce que le vectoriseur savait faire est déjà fait à la main. Moins de 1 % ne vaut pas un correctif de plus ni une nouvelle clé du cache des paquets.
+
+### `0081` : le DTS en virgule fixe en NEON (2026-12-11)
+
+Le décodeur DTS prend la virgule fixe pour le DTS-HD Master Audio (XLL, sans perte), courant dans les films 4K. Ses deux fonctions de calcul sont en C sur ARM : la synthèse QMF (`synth_filter_fixed`) et l'IMDCT à 32 bandes (`imdct_half_32`). FFmpeg n'a de NEON que pour la synthèse en flottants.
+
+**`patches/0081`** : les deux en intrinsèques NEON (`libavcodec/aarch64/synth_filter_fixed_neon.c`, `libavcodec/aarch64/dcadct_neon.c`), branchés dans `ff_synth_filter_init_aarch64` et `ff_dcadct_init`. Quatre voies ; chaque produit 32 × 32 → 64 bits par `smull`/`smlal`, arrondi par `rshrn` comme `norm21`, `norm23` et `mul23`, sommes d'entiers dans les mêmes types que le C. Des entiers : l'ordre des sommes ne change rien. Les variantes à 64 bandes (96 kHz) restent en C.
+
+**Au bit près :**
+- essais au hasard contre le C de FFmpeg 9.1 (sur le Pixel 6 Pro, GCC 14) : 1 000 000 d'appels de la synthèse (tous les décalages du tampon, fenêtres jusqu'à 30 bits, échantillons jusqu'à 24 bits, valeurs extrêmes une fois sur huit), 3 000 000 de l'IMDCT, **aucun écart** ;
+- `framemd5` du son entier de l'extrait d'Interstellar (DTS-HD MA 5.1, 24 bits, 2 min) : identiques en 1 fil, en fils automatiques, avec `-core_only 1`, et avec le cœur forcé en virgule fixe (`-flags bitexact -core_only 1`).
+
+**Vitesse**, construction comme le paquet (GCC 12, croisée), décodage seul de 60 s d'Interstellar, un cœur, 3 passes alternées sous 48 °C, médianes, durée / processeur :
+
+| | 9.1 | + synthèse | + synthèse et IMDCT (`0081`) |
+|---|---|---|---|
+| un X1 | 1,148 / 1,140 s | 1,029 / 1,024 s (−10,4 %) | **0,892 / 0,888 s (−22,3 %)** |
+| un A55 | 4,462 / 4,454 s | 4,126 / 4,116 s (−7,5 %) | **3,598 / 3,580 s (−19,4 %)** |
+
+**Sur la chaîne de la puce** (Interstellar, 30 s, commande exacte du serveur, les 8 cœurs, 3 passes alternées) : 7,67 s et 13,60 s de processeur avant, 7,66 s et **12,86 s** après : **−0,74 s de processeur (−5,4 %)**, durée inchangée (le MFC la fixe).
+
+**Ce qui reste du DTS** (profil sur un X1, après `0081`) : `get_rice_array` 32 % (lecture des codes de Rice, bit par bit), `ff_dca_xll_filter_frame` 13 % (surtout la prédiction adaptative inverse, récursive : chaque échantillon attend le précédent), `parse_frame_data` 8 %, synthèse et IMDCT NEON 6 % chacune.
+
+`engine/ffmpeg` change : nouvelle clé du cache des paquets. Le correctif ne touche que l'arm64 (`ARCH_AARCH64`).
+
+### DEC-4, NEON fp16 des tons, 0070 : chiffrés sur le Pixel 6 Pro, écartés pour l'instant (2026-12-11)
+
+**DEC-4 (forces de bord et `hls_filter` en NEON).** Décodage HEVC seul, réglages du serveur (`-threads 4 -thread_type slice -skip_loop_filter noref`), 10 s, profil `task-clock` sur les 8 cœurs :
+
+| | forces de bord (+ `boundary_strength`) | `ff_hevc_hls_filter` | ensemble |
+|---|---|---|---|
+| Forrest, HEVC 10 bits | 2,44 % + 0,39 % | 1,25 % | 4,1 % |
+| Heart, HEVC 8 bits | 5,88 % + 0,63 % | 2,40 % | 8,9 % |
+| chaîne processeur seul (Forrest → 720p, ci-dessus) | 1,43 % | 0,65 % | 2,1 % |
+| chaîne de la puce du Pixel | — | — | 0 (le MFC décode) |
+
+Le temps des forces de bord est réparti sur les deux boucles de bord (lignes 796-812 et 837-853 de `hevc/filter.c`) : pour chaque segment de 4 pixels, deux `MvField` de 12 octets, deux octets de `cbf_luma`, trois comparaisons et des branches. Le bord du haut lit des structures contiguës et se vectoriserait (décision pour 4 segments, repli scalaire sur `boundary_strength`) ; celui de gauche lit à un pas de `min_pu_width`, sans gain à attendre du NEON. Gain plafond estimé : la moitié du bord du haut, environ 1,5 % du décodage 8 bits, 0,5 % de la chaîne processeur, rien sur le Pixel. **Écarté pour l'instant** ; à reprendre pour un serveur ARM qui décode lui-même du HEVC 8 bits (Raspberry Pi 5, RK3588 sans son décodeur).
+
+**NEON en fp16 pour nos tons.** `tonemap_rows_neon` fait 9,2 % de la chaîne processeur seul, et rien sur la chaîne de la puce, où le G2D fait les tons du HDR10 ; notre filtre n'y sert qu'au DV5 et au HLG. Le fp16 n'accélérerait que l'arithmétique (matrice, courbe, gamma), pas les lectures de tables, une voie à la fois, qui en font une grande part sur x86 comme sur ARM. Surtout, il casserait l'égalité au bit près avec x86 que nos tons gardent aujourd'hui sur toutes les machines. **Écarté** : gain plafond de l'ordre de 3 % de la chaîne processeur seul, pour une perte d'exactitude.
+
+**0070 en NEON** : déjà fait par `0099` (la moitié exacte de `zscale` en NEON, au bit près). Ce qui reste sur ARM est l'autre rapport : 4K vers 720p (1/3), que le serveur choisit sur un processeur lent, passe par zimg, **10,7 % de la chaîne processeur seul** (Forrest → 1280×534). C'est F-2, « rapport 1/3 », le plus gros gain restant sur un serveur ARM sans puce vidéo.
+
+### L'AV1 du Pixel sur le bloc BigOcean (`av1_bigocean`, 2026-12-11)
+
+`0013` construit depuis octobre le décodeur `av1_bigocean` (le bloc AV1 du Tensor G1, par le démon `p6-av1d` de Pixel Server), mais le serveur ne s'en servait pas : sur le Pixel, l'AV1 passait entièrement par le processeur (dav1d, `zscale`, nos tons, puis l'encodeur du MFC). Le Jellyfin du Pixel 6, lui, le prend déjà (son enveloppe `jellyfin-ffmpeg`).
+
+**Le banc.** Le paquet `pixel-server-bigocean-gs101` 0.2.1 est installé sur le Pixel 6 Pro (accord du propriétaire), avec les pièces d'Android extraites sur le Pixel 6 (`oriole BP3A.250905.014`, `libbo_av1.so` reconnue) : le Pixel 6 Pro n'a plus Android pour les extraire. Aucun extrait du banc n'est en AV1 : 30 s de Forrest (à partir de 60 s) encodées en AV1 Main 10 bits HDR10 par SVT-AV1 2.3 (preset 8, CRF 30), 3840×1604, 720 images, AAC copié.
+
+**Les mêmes images que dav1d** : `framemd5` en P010 identiques, `av1_bigocean` sans repli (`-bigocean_repli 0`, la session est dans le journal du démon) contre `libdav1d`, deux passes.
+
+**Le serveur** (`hardware.go`) :
+- au démarrage, sur la puce gs101, l'échantillon AV1 du serveur (`av1Sample`) est décodé par `av1_bigocean -bigocean_repli 0` : il réussit si le démon répond au compte qui lance FFmpeg, et échoue sinon (« BigOcean indisponible ») ;
+- s'il réussit, la puce « décode » aussi l'AV1 Main 4:2:0 en 8 et 10 bits jusqu'à 4096×2304, comme l'enveloppe de Pixel Server ; la chaîne devient celle du HEVC : `av1_bigocean`, `scale_g2d` (tons BT.2390 du G2D pour le HDR10), encodeur du MFC ;
+- `-bigocean_cpu 0` quand le G2D est le premier filtre (pas de désentrelacement ni de tons au processeur) : les images vont au G2D sans invalidation des caches pour le processeur.
+
+**Mesure**, Pixel 6 Pro, 30 s, la chaîne d'avant et la nouvelle, mêmes débits, 3 passes alternées, chacune sous 48 °C, durée / processeur :
+
+| | passe 1 | passe 2 | passe 3 | médiane |
+|---|---|---|---|---|
+| avant : dav1d, `zscale`, `tonemap_protoflix`, MFC | 18,72 / 72,17 s | 18,51 / 71,37 s | 18,71 / 71,78 s | 18,71 / 71,78 s |
+| après : BigOcean, G2D, MFC | 6,05 / 4,69 s | 6,19 / 4,66 s | 6,20 / 4,71 s | **6,19 / 4,69 s** |
+
+**−67 % de durée (1,6 → 4,8 fois le temps réel), −93 % de processeur.** Le banc du serveur (`banc_test.go`) donne 19,1 s avant et 5,8 s après pour le même extrait.
+
+**Trois conversions 4K à la fois** : le démon en sert deux (budget de 8 unités, 4 par flux 4K) ; il refuse la troisième (`EBUSY`), qui part avec libdav1d dans le même décodeur, puis revient au bloc à une image clé dès qu'il se libère. Les trois vont au bout, 720 images chacune : 9,0, 9,0 et 15,4 s.
+
+Pas de changement dans `engine/ffmpeg` (le décodeur était déjà construit) : la clé du cache des paquets ne bouge pas pour ce point.
+
+### Pixel : notre courbe NEON face à la BT.2390 du G2D, le coût (2026-12-11)
+
+La question du plan (Q-4, « Pixel 6 ») : faire les tons du HDR10 par notre filtre sur les cœurs ARM, à la place de la BT.2390 du G2D. Pixel 6 Pro, FFmpeg du paquet 1.2.0, Interstellar 4K HDR10, 30 s, décodage MFC, réduction en 1080p par le G2D, encodeur MFC au débit du serveur, sans le son. 3 passes alternées, chacune sous 48 °C, durée / processeur :
+
+| Tons | passes | médiane |
+|---|---|---|
+| G2D, `tonemap=bt2390` (la chaîne du serveur) | 7,70 / 5,14 · 7,76 / 5,24 · 7,74 / 5,20 s | **7,74 / 5,20 s** |
+| `tonemap_protoflix dynamic=1` (G2D en P010, puis NEON) | 13,04 / 56,67 · 13,32 / 57,36 · 12,99 / 55,21 s | 13,04 / 56,67 s |
+| `tonemap_protoflix`, pic fixe | 12,57 / 50,90 · 12,59 / 50,74 · 12,31 / 49,71 s | 12,57 / 50,74 s |
+
+Notre courbe coûte **11 fois plus de processeur** (environ 1,9 cœur plein pendant la lecture) et ramène la chaîne de 3,9 à 2,3 fois le temps réel. Le Pixel en sert trois à la fois avec le G2D ; avec notre courbe, deux au plus, et rien d'autre à côté. Le jugement à l'œil de Q-4 (2026-12-01 : différences minimes entre Hable et BT.2390) ne justifie pas ce prix. **Recommandation : garder la BT.2390 du G2D sur le Pixel** ; notre filtre y reste pour ce que le G2D ne sait pas faire (DV5, HLG, pic de chaque scène).
+
+### Pixel : les caches du noyau dans la chaîne de la puce, `0101` et `exynos_mfc` (2026-12-11)
+
+**La question** : les 24 % de processeur que la chaîne de la puce passe dans le noyau, à nettoyer et invalider les caches (profil plus haut). D'où vient ce temps, et que peut-on retirer ? Pixel 6 Pro, noyau 7.0.6-1-gs101 (révision 25), Interstellar 4K HDR10, 30 s, décodage MFC, réduction en 1080p et BT.2390 par le G2D, encodeur MFC au débit du serveur.
+
+**Où, précisément** (chaîne vidéo seule, `perf record -a -g -e task-clock`, tous les fils du système, celui d'interruption du MFC compris : environ 6,8 s de processeur pour 30 s, dont **5,6 s (82 %) pour les caches**) :
+
+| Opération | Fil | Processeur pour 30 s |
+|---|---|---|
+| nettoyage de chaque image du décodeur (4K P010, 24,9 Mo) quand ffmpeg la rend (`mfc_dec_qbuf` → `vb2_dma_sg_prepare`) | filtres | 1,67 s |
+| invalidation de cette image en fin de décodage (`vb2_buffer_done` → `vb2_dma_sg_finish`) | interruption du MFC | 1,65 s |
+| attente du verrou du MFC pendant ces nettoyages (`mutex_spin_on_owner`) | décodeur, encodeur | 0,71 s |
+| projection et rendu de la cible du G2D à chaque image (tas `system` : nettoyage, puis invalidation) | filtres | 0,81 s |
+| nettoyage du tampon de flux du décodeur : **6,2 Mo** pour des paquets de 17 ko | décodeur | 0,43 s |
+| nettoyage de l'image importée par l'encodeur (`mfc_enc_buf_prepare` → `end_cpu_access`) | encodeur | 0,33 s |
+
+Le processeur n'écrit ni ne lit jamais les images du décodeur : le G2D les lit directement. Ces nettoyages ne servent à rien dans cette chaîne, mais le noyau ne peut pas le savoir.
+
+**Les corrections** :
+- **(A) indications de cache de V4L2**. `exynos_mfc` (Pixel Server, `noyau/gs101/modules/video/mfc/mfc.c`) accepte maintenant `V4L2_BUF_FLAG_NO_CACHE_CLEAN` et `NO_CACHE_INVALIDATE` sur ses files CAPTURE (`allow_cache_hints`). Le correctif `0101` ajoute aux décodeurs v4l2m2m l'option `capture_cpu` (1 par défaut). À 0, seul un périphérique lit les images, et ffmpeg pose les deux indications à partir du deuxième QBUF de chaque tampon : le premier nettoie les pages neuves, mises à zéro par le noyau. Les encodeurs posent toujours `NO_CACHE_CLEAN` sur leur flux, que le processeur lit (recopie) sans jamais l'écrire ; l'invalidation reste. Si `scale_g2d` doit malgré tout lire une image au processeur (repli swscale), il invalide d'abord les caches par `DMA_BUF_IOCTL_SYNC` (`0014`). Un pilote qui n'annonce pas `V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS` (le `exynos_mfc` installé aujourd'hui) ignore les indications.
+- **(B) le flux du décodeur nettoyé sur ses seuls octets**. `exynos_mfc` (`mfc_mem.c`, `mfc_dec_vb2.c`) nettoie lui-même les `bytesused` octets écrits par ffmpeg et fait sauter le nettoyage complet de vb2. Le MFC ne lit que ces octets. Aucun changement dans ffmpeg.
+- Le serveur passe `-capture_cpu 0` aux décodeurs `hevc_v4l2m2m` et `h264_v4l2m2m` quand `scale_g2d` est le premier filtre, aux mêmes conditions que `-bigocean_cpu 0` (ni tons au processeur, ni désentrelacement ; les sous-titres incrustés le sont après `scale_g2d`, sur ses propres images). Il le fait si son FFmpeg connaît l'option (essai au démarrage, `Hardware.MFCDeviceOnly`).
+
+**Mêmes images au bit près** :
+- sortie du G2D en `framemd5` (Interstellar 30 s, 724 images) : 7192b69f2608672f avec le FFmpeg de référence, avec `capture_cpu=1` et avec `capture_cpu=0`, sous chacun des modules ;
+- flux H.264 de l'encodeur MFC : 40ea13f5e2d3239d dans les trois cas ;
+- décodage MFC lu au processeur, comparé au décodeur logiciel, sous le module (B) : Interstellar 10 s e811dad28b123a6d, Parfaits (H.264) 10 s 70c743ad48f9cb6f, identiques ;
+- repli swscale de `scale_g2d` (Heart 4K SDR vers 640×268, 24 images par swscale) : 98f053b59ad54bd3 avec `capture_cpu=1` comme avec 0.
+
+**Mesures**, 3 passes alternées, chacune sous 45 °C. « Processeur » : celui de ffmpeg (`perf stat`). « Système » : tout le système pendant la passe (`/proc/stat`), qui compte aussi le fil d'interruption du MFC, là où se faisait l'invalidation. Durée / processeur / système, médianes :
+
+| Chaîne vidéo seule, Interstellar | durée | processeur | système |
+|---|---|---|---|
+| module (A), FFmpeg de référence | 7,63 s | 5,11 s | 8,14 s |
+| module (A), `0101`, `capture_cpu=1` | 7,64 s | 5,03 s | 8,09 s |
+| module (A), `0101`, `capture_cpu=0` | **7,27 s** | **2,66 s** | **4,13 s** |
+
+| Chaîne vidéo seule, `capture_cpu=0`, modules alternés | durée | processeur | système |
+|---|---|---|---|
+| module (A) | 7,36 s | 2,69 s | 4,53 s |
+| module (A) + (B) | 7,35 s | **2,29 s** | **3,76 s** |
+
+| Chaîne complète du serveur (avec le DTS-HD MA vers l'AAC 5.1), Interstellar | durée | processeur | système |
+|---|---|---|---|
+| module installé, FFmpeg de référence (1.2.0 + `0081`) | 7,67 s | 12,94 s | 16,48 s |
+| module (A) + (B), `0101`, `capture_cpu=0` | **7,31 s** | **9,96 s** | **11,68 s** |
+
+Chaîne complète : **−23 % de processeur pour ffmpeg, −29 % pour le système**, −4,7 % de durée. Les passes, dans l'ordre : référence 7,61 / 5,11 / 8,14 ; 7,63 / 5,09 / 8,25 ; 7,72 / 5,20 / 8,11 · `capture_cpu=1` 7,64 / 5,03 / 8,09 ; 7,62 / 4,93 / 7,92 ; 7,70 / 5,07 / 8,33 · `capture_cpu=0` 7,27 / 2,66 / 4,13 ; 7,26 / 2,62 / 4,86 ; 7,39 / 2,76 / 4,07 · (A) 7,32 / 2,60 / 4,54 ; 7,42 / 2,72 / 4,53 ; 7,36 / 2,69 / 3,97 · (A)+(B) 7,32 / 2,36 / 3,80 ; 7,38 / 2,29 / 3,76 ; 7,35 / 2,28 / 3,54.
+
+Deux autres films, chaîne vidéo seule, sous le module (A) + (B) (un seul rechargement, voir l'incident plus bas ; (B) joue donc dans les deux lignes) :
+
+| Film | FFmpeg de référence | `capture_cpu=0` |
+|---|---|---|
+| Forrest 4K HDR10 (P010) | 6,07 / 3,92 / 6,62 s | **5,96 / 2,12 / 3,25 s** (−46 % / −51 %) |
+| Heart 4K SDR (NV12, images de 12 Mo) | 6,81 / 3,21 / 5,01 s | **6,74 / 2,45 / 3,64 s** (−23 % / −27 %) |
+
+**Écartés, avec leurs chiffres** :
+- **(C) la cible du G2D**, 0,81 s pour 30 s. Le tas `system` nettoie à chaque projection et invalide à chaque rendu, et le pilote du G2D projette à chaque travail. Pour l'éviter, il faudrait que le G2D garde ses projections d'un travail à l'autre. Mais le tas synchronise alors toutes les projections ouvertes à chaque `end_cpu_access` de l'encodeur : le nettoyage de l'encodeur doublerait (+0,33 s), pour un gain net d'environ 0,5 s. Cela demanderait aussi une option de plus dans `scale_g2d` et dans le serveur (sinon, le processeur lirait des lignes périmées derrière une incrustation de sous-titres). **Gardé pour plus tard** (décision du propriétaire, 2026-12-11).
+- **(D) la synchronisation de l'image importée par l'encodeur**, 0,33 s. Elle est nécessaire : quand des sous-titres sont incrustés, `overlay` écrit au processeur dans l'image du G2D avant l'encodeur, et c'est ce nettoyage qui la rend juste.
+
+**Ce qu'il reste à faire, côté Pixel Server** : publier (A) et (B) dans `pixel-server-modules` ; c'est au propriétaire de décider. Avec l'`exynos_mfc` installé, `0101` ne change rien. Le Jellyfin du Pixel gagnerait la même chose s'il pose les mêmes indications.
+
+**Incident pendant les mesures** : le Pixel 6 Pro a redémarré une fois (13 h 22, environ 30 s). Au 17e rechargement d'`exynos_mfc` de la journée, `v4l_id` (udev) a ouvert le nouveau nœud avant la fin de l'installation du cœur, et `mfc_iommu_map_firmware` a déréférencé un domaine IOMMU nul (oops, puis `panic_on_oops`). J'avais chargé le module avec `amorcage=1` d'emblée, alors que le pilote met ce paramètre à 0 précisément pour éviter cette course. Le défaut existait avant ces changements. Au démarrage du téléphone, le pilote est chargé avec `amorcage=1` (`modprobe.conf` de `pixel-server-materiel-gs101`) : la même course y est possible en principe, mais elle n'y a jamais été vue. Les services du téléphone sont repartis d'eux-mêmes. Pour recharger le module sans risque : `insmod` (amorçage à 0), `udevadm settle`, puis `echo 1 > /sys/module/exynos_mfc/parameters/amorcage`.
+
+#### Suite : flux de l'encodeur invalidé sur ses octets, et `0104` (2026-12-11, soir)
+
+**`0104` est retiré le 2026-12-12, avant la 1.3.0.** Contrôle au bit près de la construction arm64 (Pixel 6 Pro, nouveau pilote `exynos_mfc`, chaîne MFC → G2D → encodeur MFC, réglages par défaut) : la sortie ne se répétait plus. Heart en H.264, 8 essais alternés par construction : 1.2.0 stable (8 sur 8), `0101` sans `0104` stable et identique à la 1.2.0 (8 sur 8), `0101` + `0104` différent 4 fois sur 8. Forrest en HEVC, 4 essais : 1 sortie en 1.2.0, 4 avec les deux. Cause et effet à l'image pas encore connus. Les gains de `0104` notés ci-dessous ne sont donc pas dans la 1.3.0.
+
+- **Flux de l'encodeur** (`exynos_mfc`, `mfc_mem_inval_stream`). vb2 invalidait tout le tampon de flux de l'encodeur (1,5 Mo en 1080p) à la fin de chaque image, pour des paquets de quelques dizaines de ko. Le pilote n'invalide plus, au DQBUF, que les octets rendus (`data_offset + bytesused`). Au profil (`perf -a`, Interstellar, chaîne vidéo), l'invalidation du fil d'interruption du MFC tombe de 0,23 % à 0,03 % des cœurs, et celle du DQBUF ne se voit pas : environ 0,12 s pour 30 s. C'est trop peu pour ressortir du bruit des passes. Mêmes flux au bit près : H.264 40ea13f5e2d3239d et HEVC 163d9545a3fc7826, identiques sous le module installé et sous le module modifié.
+- **`0104` : l'encodeur reprojetait l'image du G2D à chaque image.** Ce profil montrait aussi le nettoyage de l'encodeur passer de 0,41 à 0,66 % d'une passe à l'autre : `vb2_dma_sg_map_dmabuf`. Une sonde (`kprobe`) le compte **720 fois pour 720 images**, alors que le G2D n'alloue que 5 dma-buf. L'encodeur rend chaque tampon avant l'image suivante, et `0012` prenait le premier tampon libre quand aucun n'avait encore ce dma-buf : toujours le même tampon, qui changeait de dma-buf à chaque image. vb2 détachait alors la projection et en refaisait une, avec le nettoyage des caches de toute l'image. `0104` prend le tampon le moins récemment servi : **5 projections** pour 30 s, même flux H.264 (40ea13f5e2d3239d).
+
+  | Interstellar, 3 passes alternées, module (A)+(B)+flux de l'encodeur | durée | processeur de ffmpeg | système |
+  |---|---|---|---|
+  | chaîne vidéo, `0101` seul | 7,41 s | 2,40 s | 3,70 s |
+  | chaîne vidéo, `0101` + `0104` | 7,52 s | **2,20 s** | 4,44 s |
+  | chaîne complète, `0101` seul | 7,57 s | 10,48 s | 12,14 s |
+  | chaîne complète, `0101` + `0104` | 7,55 s | **9,98 s** | 12,03 s |
+
+  Le processeur de ffmpeg baisse dans chacune des six paires de passes (2,47 → 2,12 ; 2,32 → 2,20 ; 2,40 → 2,26 ; 10,51 → 9,98 ; 10,43 → 10,14 ; 10,48 → 9,96 s). Pour le système, l'écart reste dans le bruit des services du téléphone, qui varie de ±0,6 s d'une passe à l'autre. Sous le module installé aujourd'hui, `0104` ne gagne presque rien sur la chaîne complète (12,97 → 12,87 s, dans le bruit).
+
+#### L'échappement de l'AAC sur ARM : deux essais, aucun gain (2026-12-11, nuit)
+
+Profil de l'encodeur AAC seul sur le Pixel 6 Pro (Interstellar 5.1, 640 kb/s, un fil, `perf` à 1 999 Hz) : `quantize_and_encode_band_cost_ESC` 20,8 %, `nmr_trellis_fwd_vec4` 19,7 %, les paires non signées 5,1 %, les livres 1 à 6 (`cost_small_c`) 4,8 %. Tous les appels chauds (courbes `nmr`, treillis des livres) passent par le coût seul, déjà en NEON (`cost_pairs_neon`, 0031). Dans la fonction, les échantillons attendent pour un tiers les deux racines carrées de l'échappement (puis la lecture de `esc_pow43`), et pour un tiers la somme du coût, paire par paire.
+
+- **En deux passes** : d'abord le terme de chaque paire, sans rien porter d'un tour à l'autre, puis la somme dans le même ordre, avec le même arrêt à `uplim`.
+- **Sans racines carrées** : la magnitude `c` ne fait que croître avec `a = |x|·Q`. Une table de 8 192 seuils (le plus petit `a` qui donne chaque `c`) la retrouve donc exactement à partir de l'estimation `scaled × Q34`. La table a été vérifiée sur les 2,1 milliards de flottants positifs, pour les deux arrondis : aucune différence.
+
+Les deux essais donnent les mêmes sorties au bit près (Interstellar 5.1 à 640 et 192 kb/s, Heart 5.1 et stéréo, avec et sans fils, codeurs `nmr`, `twoloop` et `fast`). Ni l'un ni l'autre ne gagne :
+
+| AAC 5.1 640 kb/s, Interstellar lu 4 fois, un fil, 3 passes alternées | durée | processeur |
+|---|---|---|
+| référence (1er lot) | 5,83 s | 7,81 s |
+| deux passes (1er lot) | 5,78 s | 7,67 s |
+| référence (2e lot) | 5,82 s | 7,66 s |
+| deux passes (2e lot) | 5,77 s | 7,68 s |
+| seuils (2e lot) | 6,06 s | 8,01 s |
+
+Le −1,8 % du premier lot ne se retrouve pas au second : c'était du bruit. Avec les fils (14,98 → 14,53 s, puis 14,70 → 14,91 s) et sur la chaîne complète (12,93 → 12,90 s, puis 12,87 → 12,89 s), les écarts restent dans le bruit. Les seuils coûtent 4 % : les quatre lectures de table par voie pèsent plus que les deux `fsqrt` qu'elles remplacent. Rien n'est gardé. Ce qui reste dans l'échappement est la somme dans l'ordre (le prix du bit près) et la dépendance entre les étapes ; la passe avant du treillis (`nmr_trellis_fwd_vec4`, 19,7 %) est la piste suivante.
+
+#### `0106` : la passe avant du treillis `nmr` sur huit candidats en NEON (2026-12-11, nuit)
+
+`nmr_trellis_fwd_vec4` (19,7 % de l'encodeur AAC sur le Pixel) cherche, pour chaque candidat d'une bande, le moins cher de la bande précédente. Pour un vecteur de quatre candidats, sa boucle des `k` forme une chaîne (`bestc` par `fminnm`, puis `bestk`) qu'un seul vecteur ne remplissait pas. `0106` traite huit candidats à la fois sur aarch64 : deux vecteurs de quatre, soit deux chaînes indépendantes dans la même boucle, comme l'AVX2 en un registre. Chaque moitié fait les opérations de la version à quatre voies, écrites de la même façon. Les `k` en plus ne lisent que la bordure `+inf`, qui ne gagne jamais. Les vecteurs de 32 octets de GCC l'auraient fait en une macro, mais GCC ramène leurs comparaisons au scalaire, avec des allers-retours par la pile.
+
+- **Au bit près** : 300 000 treillis aléatoires, dont la moitié pleins d'égalités, donnent les mêmes `bp` et le même dernier candidat ; les sorties AAC sont identiques (Interstellar 5.1 à 640 et 192 kb/s, Heart 5.1 et stéréo, avec et sans fils).
+- **La passe seule** (48 bandes, 40 à 96 candidats, un cœur fixé par `taskset`) :
+
+  | cœur | 4 voies | 8 voies |
+  |---|---|---|
+  | X1 | 73,2 µs | **51,1 µs** (−30 %) |
+  | A76 | 89,2 µs | **75,4 µs** (−15 %) |
+  | A55 | 558 µs | **405 µs** (−28 %) |
+
+- **L'encodeur entier** (Interstellar 5.1 lu 4 fois, 640 kb/s, un fil, **5 passes alternées**) : 5,82 → **5,71 s** de durée, plus courte dans les cinq paires, et 7,76 → 7,57 s de processeur, plus bas dans quatre paires sur cinq. Avec les fils (14,99 → 14,82 s) et sur la chaîne complète (12,89 → 12,91 s), les écarts restent dans le bruit.
+
+#### `0107` : les livres 1 à 6 de l'AAC en NEON, au bit près (SON-2, 2026-12-11, nuit)
+
+`cost_small_c` (`0034`) calcule le coût seul des livres 1 à 6 pour les courbes `nmr` : 4,6 % de l'encodeur 5.1 à 640 kb/s sur le Pixel, et davantage aux débits courants, où ces livres servent plus. `0107` traite quatre groupes à la fois, un par voie : `vld4q` (ou `vld2q` pour les livres 5 et 6) sépare les coefficients de chaque groupe. Les valeurs des niveaux se lisent avec `vqtbl3q`, dans une copie de la table complétée à 12 flottants, et les bits de chaque code voie par voie. Chaque voie fait les opérations du C dans le même ordre : `t − val·IQ`, `d0² + d1² + d2² + d3²`, puis `rd·λ + bits`. GCC n'en fusionne aucune en `-std=c17`, et les intrinsèques non plus. Seule la somme du coût, avec son arrêt à `uplim`, va groupe par groupe. Les groupes qui restent en fin de bande passent par la boucle du C.
+
+- **Au bit près** : 3 millions de bandes aléatoires (chaque livre, chaque taille de 4 à 96, `uplim` fini ou infini, valeurs `±0`, minuscules et énormes) donnent le même coût et les mêmes bits. Les sorties AAC sont identiques : Interstellar 5.1 à 640 et 192 kb/s, Heart 5.1 à 384, stéréo à 128 et 96 kb/s, avec et sans fils, codeurs `nmr`, `twoloop` et `fast`.
+- **La fonction seule** (bandes de 8 à 32 coefficients, les six livres, un cœur fixé) : X1 292 → **173 ms** (−41 %), A76 459 → **241 ms** (−48 %), A55 2,75 → **0,99 s** (−64 %).
+- **L'encodeur entier, un fil, 5 passes alternées** :
+
+  | | durée | processeur |
+  |---|---|---|
+  | Heart stéréo 128 kb/s, lu 4 fois, avant | 2,16 s | 3,06 s |
+  | même chose, `0107` | 2,13 s | **2,98 s** (−2,6 %, plus bas dans les 5 paires) |
+  | Interstellar 5.1 640 kb/s, lu 4 fois, avant | 5,73 s | 7,57 s |
+  | même chose, `0107` | 5,69 s (plus courte dans les 5 paires) | 7,63 s (bruit) |
+
+  Sur la chaîne complète, l'écart reste dans le bruit : 10,12 → 10,14 s de processeur, sur 3 passes. C'est sous le nouveau module `exynos_mfc`, installé ce soir sur le Pixel 6 et le Pixel 6 Pro avec l'accord du propriétaire, d'où la référence à 10,1 s au lieu de 12,9 s.
+
+## Un saut sans rouvrir la carte : ce que coûte le démarrage de FFmpeg (2026-12-11)
+
+**La question** (plan V2, « FFmpeg qui dure d'un saut à l'autre ») : à chaque saut, le serveur tue FFmpeg et en lance un autre. Quelle part du saut tient au démarrage, et donc qu'économiserait un FFmpeg gardé ?
+
+**Mesure.** Portable au calme : RTX 3050 (pilote 620.73, mode persistance désactivé, `DynamicPowerManagement=2`), iGPU Vega (`renderD128`), FFmpeg du paquet (07f70790). Fichiers chauds (lus avant), carte réveillée. 3 passes après une passe chaude, à 3 endroits du film (`bench` : `relance.sh`, `relance2.sh`, `relance3.sh`, scripts du banc non gardés). Durée de chaque commande, de son lancement à sa fin, en ms :
+
+| Étape | Forrest 4K HDR10 | Heart 4K SDR |
+|---|---|---|
+| FFmpeg lancé, rien fait (`-version`, ou 1 image lavfi) | 9-11 | 9-11 |
+| Ouvrir le fichier, sauter, lire un paquet | 13-14 | 11-12 |
+| **Ouvrir CUDA** (`-init_hw_device cuda`, une image envoyée) | **248-252** | **243-278** |
+| Ouvrir CUDA et NVENC (une image 1080p encodée) | 296-318 | 292-366 |
+| NVDEC jusqu'à la première image après le saut (CUDA compris) | 415-568 | 387-476 |
+| Chaîne RTX du serveur, première image encodée | 570-598 | 443-502 |
+| Chaîne RTX du serveur, 1 s de film | 630-638 | 510-591 |
+| Ouvrir x264 (une image) | 28-29 | 28 |
+| Décodage processeur jusqu'à la première image | 793-974 | 373-519 |
+| Chaîne processeur (zscale, nos tons, x264), 1 s de film | 1 250-1 366 | 744-1 008 |
+
+Autres cartes, mêmes conditions (3 passes) : ouvrir VA-API 39 ms (avec l'encodeur H.264 : 47-51) ; Vulkan sur la Vega 148-152 ms ; Vulkan sur la RTX 668-697 ms. Un contexte CUDA ouvert et au repos prend 46 Mio sur la carte.
+
+**Ce que ça dit :**
+- **Sur Nvidia, ouvrir CUDA fait 40 à 50 % d'un saut** (≈ 250 ms sur 510-640), et NVENC ≈ 50 ms de plus. Lancer le processus (10 ms) et ouvrir le fichier (12 ms) ne comptent pas.
+- **Sur la Vega avec nos tons Vulkan,** ≈ 190 ms (Vulkan et VA-API). **Sur le processeur seul,** ≈ 40 ms : le saut y est fait du décodage jusqu'à la cible, qu'aucun processus gardé n'évite.
+- **Un FFmpeg de réserve, carte déjà ouverte, prend donc l'essentiel du gain**, sans toucher au cœur de FFmpeg : le serveur lui envoie sa commande au moment du saut. Le FFmpeg qui dure tout le film (re-saut dans le même processus, sortie HLS relancée dans un autre dossier) gagnerait en plus NVDEC, NVENC et la fin de l'ancien processus (≈ 100-150 ms), pour une refonte des outils de FFmpeg (ordonnanceur, vidage des files) : à reconsidérer après la réserve.
+- **À surveiller :** une réserve garde la carte éveillée. Sur un portable dont la RTX s'endort (`DynamicPowerManagement=2`), elle ne doit vivre qu'autour d'une lecture, comme le réveil de la carte à l'ouverture de la page d'un titre.
+
+### Le FFmpeg de réserve, prototype (branche `claude/ffmpeg-reserve`, 2026-12-11)
+
+**Le principe.** Le correctif `0102` ajoute `-pf_reserve` à `ffmpeg` : il ouvre la carte (`-init_hw_device cuda=cu`), écrit `pf_ready`, puis lit sa vraie commande sur son entrée standard. Sous Linux, l'entrée standard est une paire de sockets Unix, et le film arrive avec la commande (`SCM_RIGHTS`) : la réserve ne pourrait pas l'ouvrir elle-même. Sous Windows, c'est un tube, et le film est lu par son chemin. Le serveur (`reserve.go`) garde une réserve tant qu'une conversion tourne sur la carte Nvidia, puis 90 s. Une conversion la prend à son départ, et la suivante est lancée 3 s plus tard. Sous Linux, le dossier de la réserve devient celui de la conversion par un renommage : le processus et les règles de son confinement suivent le dossier, pas son nom.
+
+**Un piège trouvé en route.** Le cache CUDA de la réserve était donné par un chemin absolu. Après le renommage, ce chemin ne menait plus à rien : les noyaux des filtres étaient recompilés, et chaque saut prenait **600 ms de plus**. Il est maintenant donné relatif au dossier de travail.
+
+**Mesure, par `Engine.Start` comme le gestionnaire l'appelle** (`TestReserveSeeks`, du départ jusqu'au premier segment et à la liste écrits). Portable au calme (charge < 1), RTX 3050, FFmpeg du paquet avec `0102`, chaîne choisie par `playback.Decide` pour un navigateur en 1080p. Quatre extraits longs de 12-13 min, quatre positions chacun ; à chaque position, trois sauts à la suite :
+- **à froid :** aucun autre processus sur la carte ;
+- **pilote gardé ouvert :** une réserve présente, non utilisée ;
+- **réserve :** le saut fait par la réserve.
+
+| Extrait | À froid | Pilote gardé ouvert | Réserve |
+|---|---|---|---|
+| Forrest 4K HDR10 | 319-346 | 259-315 | **151-207** |
+| Heart 4K SDR | 263-305 | 232-270 | **130-165** |
+| Interstellar 4K HDR10 | 325-547 | 298-520 | **196-424** |
+| L'Odyssée 4K HDR10 IMAX | 497-833 | 470-755 | **361-647** |
+
+En ms. La première position de Forrest est écartée (environ 1 s dans les trois cas : la lecture à froid de cette partie du fichier).
+- **La réserve gagne 110 à 175 ms par saut**, soit 35 à 50 % d'un saut court. Le premier segment est **le même au bit près** dans les trois cas, à chaque saut.
+- **Garder seulement le pilote ouvert** (comme le ferait le mode persistance de Nvidia) gagne 25 à 35 ms : l'essentiel vient du contexte CUDA déjà fait.
+- **FFmpeg seul** (`reserve_bench.py`, 1 s de film vers `null`, Forrest et Heart, 3 passes à 3 positions) : 493-666 ms relancé contre **357-477 ms** sur une réserve.
+- **Sous Windows** (tour, GTX 1080, FFmpeg seul, petit extrait H.264 1080p vers 720p) : 299-302 ms contre **205-212 ms**.
+
+**Ce que le prototype ne fait pas encore :**
+- la réserve n'est pas utilisée quand le moteur passe par le service des médias (`mediaexec.Service()`, l'installation confinée par compte séparé) : la transmission du descripteur par son lanceur reste à vérifier ;
+- ses 46 Mio de carte ne sont pas comptés dans le budget de mémoire ;
+- le premier saut d'une séance n'a pas de réserve : elle naît au premier départ sur la carte, et pourrait naître à l'ouverture de la page d'un titre, avec le réveil de la carte ;
+- une réserve n'est pas épinglée aux cœurs rapides comme une conversion seule (`claimCPUs`) ;
+- Nvidia seulement : sur la Vega (Vulkan et VA-API, ≈ 190 ms à l'ouverture), le même mécanisme vaudrait d'être mesuré.
+
+### La réserve sous confinement, sur la Vega, et prête dès la page d'un titre (2026-12-11, après-midi)
+
+**Confinée.** Sous le lanceur (Landlock, seccomp) puis par le service des médias (`TestReserveSeeks` avec `RESERVE_LAUNCHER`, et `RESERVE_SERVICE=1`), RTX 3050, Forrest et Heart, 3 positions chacun :
+
+| Mode | À froid | Pilote gardé ouvert | Réserve |
+|---|---|---|---|
+| Confiné par le lanceur | 275-444 | 242-384 | **129-274** |
+| Service des médias | 270-457 | 236-382 | **129-274** |
+
+Même premier segment au bit près à chaque saut. Le processus de réserve est bien confiné : `Seccomp: 2`, `NoNewPrivs: 1`, entrée standard sur la socket. Un moteur confiné avait son cache CUDA sous `HOME`, un chemin absolu, perdu au renommage du dossier (600 ms de plus par saut, comme sans confinement). Le bac à sable donne maintenant `CUDA_CACHE_PATH=.nv/ComputeCache`, relatif au dossier du moteur : le même endroit qu'avant.
+
+**Vega du portable (iGPU AMD), FFmpeg seul.** La commande que le serveur donne à chaque chaîne (`TestReserveArgs`), 1 s de film vers `null`, 3 passes à 3 positions, en ms :
+
+| Chaîne | Relancé | Réserve | Gain |
+|---|---|---|---|
+| Vega, Forrest 4K HDR10 (Vulkan : décodage, nos tons, `h264_vulkan`) | 545-796 | 421-650 | **120-180** |
+| Vega, Heart 4K SDR (VA-API seul) | 375-526 | 373-489 | 0-40 |
+| RTX, Forrest 4K HDR10 | 432-578 | 303-435 | **95-165** |
+| RTX, Heart 4K SDR | 430-518 | 301-365 | **125-160** |
+
+- **Sur la Vega, la réserve vaut pour le HDR** : ouvrir Vulkan coûte environ 150 ms, ouvrir VA-API 40. Le prototype ne fait de réserve que pour Nvidia. L'étendre à la chaîne Vulkan d'AMD et d'Intel (une réserve par jeu de cartes, `drm` puis `vulkan@dr`) est la suite.
+- Le premier essai sur la RTX ne montrait aucun gain : la commande du serveur n'ouvre la carte que par `-hwaccel cuda`, et le script lançait sa réserve sans carte. La réserve du serveur ouvre toujours `cuda=cu`, que le décodeur trouve par son type.
+
+**Prête dès la page d'un titre.** `Wake`, à l'ouverture de la page d'un titre, fait naître la réserve de la carte Nvidia (une par carte), au lieu d'ouvrir la carte puis de la refermer. Elle est rendue au bout de 60 s si aucune lecture ne commence, et 60 s après la dernière conversion sur la carte.
+
+**Mémoire de la carte.** Une réserve qui attend tient 46 Mio ; prise, elle devient le contexte de la conversion. Elle ne naît que si le budget de la carte (`MemoryBudget`) a ces 46 Mio en plus des conversions en cours (`Manager.CardRoom`). Une carte pleine n'a pas de réserve, et aucun spectateur ne perd sa place pour elle.
+
+## Workers distants : la conversion pendant la lecture (étape 3d, 2026-12-11)
+
+**Montage.** Coordinateur sur Zetta (i5-2450M, Debian 13), construction de la branche `claude/workers-3d` (version `1.2.0-3d`), avec le FFmpeg 9.1-protoflix du paquet 1.2.0. Worker sur le portable Ubuntu (RTX 3050 Laptop, NVENC), même construction, lancé à la main (`protoflix worker`). Les deux voient le film par leur propre dossier (`PROTOFLIX_SOURCE_MAP`). Réseau : Zetta en filaire, le portable en Wi-Fi, même réseau local. Le portable était chargé par d'autres sessions pendant les mesures (charge moyenne 9 à 13 sur 12 fils, quatre conteneurs Docker), et sa carte à 0 % avant la première lecture.
+
+**Lecteur.** Un lecteur simulé sur Zetta, comme `bench/banc_long_windows.py` : client web H.264 1080p 8 bits, qualité `1080p`, 30 s d'avance, position rapportée toutes les 5 s, une attente comptée quand la seconde suivante n'est pas là. Film : Interstellar 4K HEVC HDR10 + DTS (12 min 06). Sur ce film et ce client, le plan va au worker (`only_chain` : l'iGPU de Zetta ne tient pas une 4K HDR, le worker la convertit avec la RTX). Le chiffre est le temps vu par le lecteur sur Zetta, réponse du coordinateur comprise.
+
+| Mesure | Résultat |
+|---|---|
+| Premier segment, worker déjà là, carte endormie | 2,34 s (essai de 20 s) |
+| Premier segment, carte réveillée | 0,81 s et 2,07 s |
+| 10 minutes de lecture | 600 s lues, 316 segments, **0 attente** |
+| Saut en avant (+180 s, vers 3 min 30) | réponse 0,78 s, premier segment 0,79 s, 0 attente |
+| Saut en arrière (-120 s, vers 2 min 30) | réponse 0,89 s, premier segment 0,90 s, 0 attente |
+
+**Ce que ça dit :** le passage par le coordinateur (le worker envoie chaque segment, le coordinateur le sert) ne se voit pas à la lecture. Un saut coûte moins d'une seconde, comme une conversion locale sur la même carte. La reprise après la chute du worker reste à mesurer sur ce banc ; elle est couverte par les tests (`TestAWorkerGoneGoesOnHere`, `TestASeekWithoutItsWorkerGoesHere`).
+
+## Accès distant des applis : le téléphone en 4G (ADR 0067, 2026-12-11)
+
+**Montage.**
+- Serveur : construction de la branche `claude/acces-distant-applis-de28f6`, sur Zetta (i5-2450M, Debian 13), derrière la box Free de la maison, sans port ouvert, IPv6 globale. Zetta faisait tourner en même temps un ffmpeg d'une autre session (charge 6, environ 400 % de CPU), et le serveur d'essai tournait sous `nice -n 10`.
+- Rendez-vous : pfmeet d'OVH (`meet.protoflix.club:7845`), non modifié.
+- Téléphone : Pixel 9 Pro du propriétaire, en 4G/5G Free (IPv6, IPv4 derrière un CGNAT), USB seulement pour adb.
+- Médias : un film d'essai de 3 min, H.264 1080p à 8 Mbit/s constants plus AAC, et trois morceaux FLAC 16 bits / 44,1 kHz.
+- Sonde : `server/cmd/awayprobe` lancé sur le téléphone, avec le même client `away` que l'appli. Chaque essai est un nouveau processus et rouvre la voie à froid. Les essais sont espacés de 8 s.
+
+| Mesure (sonde) | Résultat |
+|---|---|
+| Voie ouverte, à froid | 1,50 à 1,78 s (7 essais), toujours IPv6 |
+| Aller-retour d'une requête | 50 à 80 ms |
+| Film, lecture directe : session / premier octet / 2 premiers Mo | 78 à 105 ms / 81 ms / 0,82 à 0,92 s |
+| Film : du clic aux 2 premiers Mo | 0,87 à 1,02 s |
+| Débit soutenu | 38,2 / 37,9 / 47,5 Mbit/s sur 20 Mo ; 28,1 à 42,1 Mbit/s sur 5 Mo |
+| Musique FLAC : du clic aux 256 premiers Ko | 0,19 à 0,25 s |
+| Réouverture 8 s après, avant le correctif du port | 9,3 et 10,4 s (attente de l'annonce suivante du serveur) |
+| Réouverture 8 s après, avec `meet.AppPort` | 1,50 à 1,72 s (4 essais) |
+
+**Dans l'appli** (copie de débogage `dev.protoflix.mobile.away`) :
+- voie ouverte en 1,5 à 1,6 s au lancement ;
+- le film part en HLS : premier segment servi 1,27 et 1,31 s après la demande de session (côté serveur), image en mouvement environ 1,5 s après le toucher ;
+- musique : 250 ms côté serveur entre « Écouter » et l'envoi du fichier.
+
+Volume consommé : environ 160 Mo.
+
+### La TV par le rendez-vous (2026-12-11, nuit)
+
+**Montage.**
+- TV de référence HYUNDAI 4K (Android 14, Mali-G31, userland 32 bits), en Wi-Fi, appli de débogage avec `libpfaway.so` armeabi-v7a, compte d'essai.
+- Serveur d'essai sur Zetta, comme pour le téléphone. Même réseau que la TV : Zetta refusait le TCP de la TV vers 8397 (nftables, pendant l'essai seulement), pour que l'appli passe par le rendez-vous, ici en IPv6 dans la maison.
+- Même film d'essai (H.264 1080p, 8 Mbit/s, index en fin de fichier).
+
+| Mesure | En direct | Par le rendez-vous |
+|---|---|---|
+| Voie ouverte au lancement de l'appli | — | 1,33 à 1,36 s |
+| Sonde sur la TV : voie ouverte | — | 1,38 s (5,4 s à la première après une pause) |
+| Aller-retour | — | 4 ms |
+| Débit | ~48 Mbit/s (4 Mo de la mesure de débit en 0,69 s) | 9,4 à 44 Mbit/s (20 Mo, 6 essais) |
+| Session créée (depuis la mesure de débit) | 0,29 s | 1,54 s |
+| Lecture lancée | 5,0 s | 7,3 s |
+
+Le départ lent, autant en direct, vient de l'index en fin de fichier (plusieurs plages avant la première image) et de cette TV.
+
+### Le téléphone en IPv4 seule (2026-12-11, 23:44)
+
+**Montage.** Comme pour le téléphone en 4G plus haut, mais la sonde ne connaît que l'adresse IPv4 du rendez-vous (`meet.protoflix.club:7845`). Le Pixel 9 Pro est en 4G Free (IPv4 derrière le CGNAT de l'opérateur), Wi-Fi coupé par un script détaché pendant 40 s. Côté serveur : Zetta derrière la box Free, en IPv4 (NAT de la box). Essais espacés de 8 s ; 2 Mo pour le débit, pour ménager le forfait.
+
+| Mesure | Résultat |
+|---|---|
+| Voie ouverte, à froid | 1,74 / 1,93 / 1,84 s, par IPv4 |
+| Aller-retour | 54 à 63 ms |
+| Film : du clic aux 2 premiers Mo | 0,95 / 1,00 / 1,14 s |
+| Débit sur 2 Mo (montée en régime comprise) | 27,1 / 21,4 / 16,3 Mbit/s |
+| Musique : du clic aux 256 premiers Ko | 0,31 / 0,25 / 0,18 s |
+
+## Liens entre serveurs : la conversion chez celui qui reçoit (ADR 0050, 2026-12-11)
+
+Quand A, le serveur qui a le film, ne convertit pas pour le lien, ou le ferait en partie sur son processeur, B (qui reçoit) lit l'original chez A et le convertit lui-même. FFmpeg reçoit l'original par un tuyau, sans réseau. Le détail est dans [l'étude](../../docs/design/federation/conversion-chez-celui-qui-recoit.md).
+
+**Conditions de l'essai :**
+- **A = Zetta** : i5-2450M, puce Intel HD 3000 en VA-API (décode le H.264, pas le HEVC ; encode le H.264).
+- **B = le portable** : Ryzen 5 5600H, RTX 3050, NVENC.
+- Deux serveurs d'essai de la branche `claude/conversion-receveur`, avec le FFmpeg 9.1 du projet des deux côtés.
+- Réseau local de la maison : Ethernet pour Zetta, Wi-Fi pour le portable.
+- Lecteur simulé demandant du H.264 en HLS, au plus 1280×720 ou 1920×1080.
+- Temps pris depuis le PC de développement, qui télécharge les segments l'un après l'autre. « Vitesse » : secondes de film reçues par seconde écoulée.
+- **Le portable portait la charge d'une autre session** (construction d'un pilote, charge 11 à 24 pour 12 fils). Ses chiffres sont donc plutôt pessimistes.
+- Écartés : le premier essai après le démarrage (29,7 s, la carte endormie se réveillait), et ceux qui tombaient pendant le banc de démarrage des serveurs.
+
+| Film (débit de l'original) | Conversion | Qui convertit | Premier segment | Vitesse |
+|---|---|---|---|---|
+| Tulsa, H.264 1080p (4,2 Mb/s), depuis 2 min | → 720p | A (tout sur la puce Intel) | 0,37–0,39 s | 8,3–8,4× |
+| idem, conversion refusée pour le lien | → 720p | B | 1,1–2,5 s | 13–17× |
+| Tulsa depuis le début, conversion refusée | → 720p | B | 2,3 s | 11× |
+| Sintel, H.264 1080p (10,6 Mb/s), depuis 5 min | → 720p | A | 0,36 s | 9,9× |
+| idem, conversion refusée | → 720p | B | 1,8 s | 12,3× |
+| Heart, HEVC 3840×1600 (16,9 Mb/s), depuis 1 min | → 1080p | A (le processeur décode) | 2,6 s | 1,11× |
+| idem, avec la règle « tout sur la carte » | → 1080p | B | 1,2–1,3 s | 10,6–11,9× |
+
+**À retenir :**
+- Quand B convertit, le premier segment arrive 1 à 2 s plus tard : B doit lire l'en-tête de l'original et trouver chez A le bloc juste avant la position.
+- A garde donc la conversion quand il fait tout sur sa carte. Sinon, si B a une carte qui fait tout, c'est B qui convertit.
+
+## Aperçus et copies hors ligne par les tons de la lecture (PLAN-V2 A-3, A-4, 2026-12-11, soir)
+
+Branche `claude/apercus-hors-ligne`. Mesures sur Zetta (i5-2450M, 2 cœurs, 4 fils, au repos, `nice -n 10`), FFmpeg `ff-head` avec `tonemap_protoflix`.
+
+**Aperçus (A-3).**
+- **Avant :** `fps`, puis zscale et Hable sur l'image 4K entière, puis la réduction en vignette.
+- **Après :** `fps`, puis la réduction (`zscale` bicubique), puis `tonemap_protoflix`. Le HLG passe par `trc=hlg`. Le Dolby Vision 5 passe par `trc=dovi` : ses aperçus étaient sautés jusqu'ici ; sans le filtre, il n'en a toujours pas, car des couleurs fausses valent moins que rien. Un FFmpeg sans notre filtre repasse par l'ancienne chaîne (réduite d'abord), puis sans tons.
+- **Référence :** `tonemap_protoflix` sur l'image entière, puis `zscale` spline36 jusqu'à la vignette.
+- Images clés seules, `-threads 2`, une image toutes les 10 s, 3 passes alternées par chaîne :
+
+| Film (durée, vignette) | Avant | Après | Écart à la référence, avant → après |
+|---|---|---|---|
+| Forrest 3840×1604 HDR10 (308 s, 320×132, 28 images) | 6,73-6,76 s, 15,9-16,3 s de processeur | **3,40-3,54 s, 3,8-4,0 s** | PSNR Y 52,9 → 49,4 dB, SSIM 0,99795 → 0,99811 |
+| Interstellar 3840×2160 HDR10 (726 s, 320×180, 72 images) | 28,2-29,7 s, 69,9-73,3 s | **16,7-17,2 s, 18,3-18,8 s** | PSNR Y 44,1 → 44,9 dB, SSIM 0,99811 → 0,99719 |
+
+- Deux fois plus vite, et quatre fois moins de processeur. Les écarts restent au-dessus de 44 dB des deux côtés : rien de visible sur une vignette de 320 points. Le gain qui compte est ailleurs : le HLG et le DV5 sortent maintenant avec les couleurs de la lecture.
+- **Les aperçus déjà faits ne sont pas refaits :** `previewVersion` reste `v1`. Le passer à `v2` referait toute la bibliothèque, SDR compris ; c'est au propriétaire de décider.
+
+**Copie hors ligne (A-4).**
+- **Avant :** zscale et Hable sur l'image entière, puis `scale` ; `bwdif` sur toutes les images ; x264 `veryfast` à débit moyen (`-b:v`, plafond à 1,5 fois).
+- **Après :** la réduction d'abord (`zscale`), puis `tonemap_protoflix` (HLG et DV5 compris, là où l'aide du filtre le dit). `bwdif` ne traite plus que les images entrelacées. x264 reprend les réglages de la lecture : CRF 15 sous un plafond égal au débit, `subme=3:trellis=1:me=dia:rc-lookahead=20`, et un nombre de fils choisi.
+- 2 passes alternées par version, 20 s de repos entre elles. VMAF 3.2.1 contre la référence : notre filtre sur l'image entière, puis spline36 en 720p. Pour Heart : spline36 seul.
+
+| Extrait, qualité « medium » (720p, 3 Mb/s) | Version | Durée | Débit | VMAF moyen | 5 % pires | 1 % pires |
+|---|---|---|---|---|---|---|
+| Forrest 4K HDR10, 69 s | avant | 428-472 s | 2,97 Mb/s | 92,73 | 83,16 | 82,04 |
+| | **après** | **128-213 s** | 3,04 Mb/s | **93,00** | **83,59** | **82,43** |
+| | après, plafond à 1,5 fois | 136 s | 4,22 Mb/s | 94,24 | 86,86 | 85,85 |
+| Heart 4K SDR, 17 s | avant | 28,2-30,8 s | 3,08 Mb/s | 80,89 | 63,59 | 60,14 |
+| | après | 31,5-32,0 s | 3,16 Mb/s | **84,08** | 61,34 | 57,62 |
+| | après, plafond à 1,5 fois | 55,6 s | 4,65 Mb/s | 89,61 | 71,55 | 68,24 |
+| | après, CRF 18, plafond à 1,5 fois | 56,5 s | 4,66 Mb/s | 89,65 | 71,72 | 68,20 |
+
+- **HDR :** 2,2 à 3,7 fois plus rapide (de 213 s à 128 s entre les deux passes, Zetta étant chaud à la seconde), et meilleur partout à taille égale.
+- **SDR :** x264 réglé comme la lecture coûte 4 à 11 % de temps de plus. Le VMAF moyen gagne 3,2 points à taille égale, mais les pires images de Heart perdent 2,3 à 2,5 points. L'ancien débit moyen laissait les passages durs monter jusqu'à 4,5 Mb/s, alors que le plafond est maintenant le débit lui-même.
+- Le plafond à 1,5 fois gagne beaucoup (de +1,2 à +10 points sur les pires images), mais le fichier grossit de 40 à 50 % sur un passage dur. Le CRF ne change rien alors : c'est le plafond qui décide. Le choix entre la taille annoncée et les pires images revient au propriétaire.
+- Fichiers : `/root/apercus`, `/root/horsligne` sur Zetta ; scripts `apercus.sh`, `horsligne.sh`, `horsligne2.sh`.
+
+## `0105` : un DPB Vulkan à la taille du flux (PLAN-V2 DEC-5, 2026-12-11, soir)
+
+Branche `claude/vulkan-dpb`. Portable Ubuntu, iGPU Vega du Ryzen (RADV) ; décodage HEVC Vulkan, puis `scale_vulkan`, `tonemap_protoflix_vulkan` et `h264_vulkan` (chaîne du serveur), 60 s, une passe seule à la fois. La mémoire est le pic de `drm-total-gtt + drm-total-vram` dans le fdinfo du processus (les `drm-memory-*` doublent les mêmes octets : mes premiers chiffres étaient comptés deux fois).
+
+**Le constat.** Le Vega annonce un DPB dédié sans `SEPARATE_REFERENCE_IMAGES` : FFmpeg crée alors une seule image à couches de `maxDpbSlots` = 17 couches de 4K P010, environ 316 Mo, alors qu'un film en utilise 5 ou 6 (`sps_max_dec_pic_buffering` = 5 pour Forrest). Nvidia (GTX 1080) annonce des références séparées : rien ne change chez lui.
+
+**Essais écartés** (Forrest, même sortie au bit près) : `-frame_queue_size 1` 595 Mo, `-extra_hw_frames 0` 617 Mo, `-async_depth 1` 609 Mo, les trois ensemble 587 Mo, contre 617 Mo. Trop peu.
+
+**`0105`.**
+- Le DPB à couches est créé avec le besoin du flux plus une : le maximum de `max_dec_pic_buffering` des SPS, borné par la carte. Les autres codecs gardent le maximum.
+- Chaque référence et l'image décodée reçoivent leur propre couche, qu'elles gardent tant qu'elles servent. Le numéro de place dans le tableau DPB de FFmpeg ne sert plus de couche : une image qui attend seulement sa sortie y garde une place, et aux raccords d'un fichier monté, ce numéro dépassait les couches. C'était la faute de la première version : 5 fois « slot 7 beyond the 7 layers » sur Forrest long et Interstellar long, et 715 erreurs sur ce dernier.
+- Les listes de références de l'image (`RefPicSet*`) donnent ces couches aussi. Sans elles, la deuxième version décodait sans erreur, mais avec des images fausses : 1 image sur 240 égale au décodeur du processeur.
+
+| Film, 60 s | Sans | **Avec `0105`** | Sortie (md5) |
+|---|---|---|---|
+| Forrest 4K HDR10 | 617-621 Mo | **416-420 Mo** (−33 %) | 054aaf1bc180, identique |
+| Interstellar 4K HDR10 | 763 Mo | **476-500 Mo** (−36 %) | 8dc81312cd32, identique |
+| Odyssée HDR10 IMAX | 690 Mo | **427 Mo** (−38 %) | 7efd203c6a46, identique |
+| Odyssée DV8 IMAX | 739 Mo | **476 Mo** (−36 %) | 735af8a416bd, identique |
+| Heart 4K SDR (mise à l'échelle seule) | 388 Mo | **291 Mo** (−25 %) | f0ccabd71d8d, identique |
+
+Durées : bimodales de 10,8 à 15,6 s des deux côtés, sans lien avec le patch.
+
+**Films entiers** (décodage seul, empreinte de chaque image par `framemd5`) :
+
+| Film | Images | Empreinte, sans = avec | Erreurs sans / avec |
+|---|---|---|---|
+| Forrest long (montage) | 17 267 | f9bcfa791b70 | 2 540 / 2 540 (raccords du montage, « Could not find ref ») |
+| Heart long | — | 154421216522 | 0 / 0 |
+| Interstellar long | — | 883bf86a5356 | 0 / 0 |
+| Odyssée HDR10 IMAX long | — | ef4a809d7aef | 0 / 0 |
+| Odyssée DV8 IMAX | — | 1987f7ac4ebf | 0 / 0 |
+
+Les 10 premières secondes de Forrest et de Heart sont aussi identiques au décodeur du processeur (240/240), avec et sans le patch. Sous Windows (GTX 1080, références séparées), le décodage Vulkan avec `0105` est identique au décodeur du processeur.
+
+**Effet sur le serveur** : la build de FFmpeg change, donc la clé du cache de FFmpeg change aussi.
+
+## Décodage vidéo isolé, Pixel 9 Pro (idée 5 des applis, 2026-12-11)
+
+Pixel 9 Pro, Android 16, sur Wi-Fi. Application téléphone de debug, branche `claude/apps-idees`, partant de fce4fa83. Le `libffmpegJNI.so` arm64 est celui du 2026-11-30, dans `apps/ffmpeg-audio/out`. Le serveur jetable tournait sur Zetta (port 18099), avec ses films d'essai faits par `testsrc2` :
+- MPEG-2 720×576 25 i/s à 6 Mbit/s + MP2 ;
+- MPEG-4 Part 2 (XviD) 720×400 en AVI ;
+- H.264 10 bits 720p 24 i/s ;
+- H.264 10 bits 1080p 24 i/s, crf 10, soit 24 Mbit/s et des images clés jusqu'à 199 Ko.
+
+Le serveur donne tous ces films en lecture directe. Chaque lecture dure environ 50 s, depuis le début. La mémoire est le PSS total (`dumpsys meminfo`) lu à 50 s. Les compteurs viennent des `DecoderCounters` de Media3, lus par une sonde de debug jamais commitée. Une propriété de debug (`debug.pf.inapp`, sonde aussi) basculait entre le décodeur dans l'appli et le décodeur isolé, dans le même APK.
+
+**D'abord, ce qui ne marche pas.** La première version faisait dessiner le processus isolé dans la `Surface`, comme l'étude le prévoyait. Android le refuse : « avc: denied { use } … scontext=u:r:isolated_app … tcontext=u:r:hal_graphics_allocator_default … tclass=fd », puis `dequeueBuffer failed` à chaque image, et l'écran reste noir. Le processus isolé écrit donc l'image dans une mémoire partagée (`SharedMemory`), et l'appli la copie à l'écran.
+
+| Film | Décodeur | Images rendues | Perdues | PSS appli | PSS `:ffmpegvideo` |
+|---|---|---|---|---|---|
+| MPEG-2 PAL | dans l'appli | 1 219 | 0 | 270,3 Mo | — |
+| MPEG-2 PAL | isolé | 1 205 | 0 | 261,6 Mo | 78,7 Mo |
+| H.264 10 bits 720p | dans l'appli | 1 169 ¹ | 0 | 315,9 Mo | — |
+| H.264 10 bits 720p | isolé | 1 164 | 0 | 278,1 Mo | 102,4 Mo |
+| H.264 10 bits 1080p ² | dans l'appli | 1 156 ¹ | 0 | 406,4 Mo | — |
+| H.264 10 bits 1080p ² | isolé | 1 166 | 0 | 354,2 Mo | 134,8 Mo |
+| MPEG-4 Part 2 | ni l'un ni l'autre | 1 222-1 227 | 0 | 248-252 Mo | — |
+
+¹ Ces lectures ont repris à 50 s plutôt qu'au début : 209 et 210 images sautées en rattrapant la reprise, aucune perdue.
+² Pour cet essai, les échantillons passaient en morceaux de 64 Ko au lieu de 256 Ko, pour faire passer chaque image clé en plusieurs appels.
+
+Le MPEG-4 Part 2 est décodé par le matériel du téléphone (`c2.exynos.mpeg4.decoder`), dans les deux cas : FFmpeg n'y sert pas sur ce téléphone.
+
+Sauts en lecture isolée, 1080p : trois fois +10 s puis deux fois -10 s depuis les boutons du lecteur. Les images reprennent à la bonne place, aucune perdue. Les 405 images sautées viennent du rattrapage après les sauts.
+
+**Ce que ça dit :**
+- Aucune image perdue de plus : l'aller-retour Binder et la copie par la mémoire partagée ne se voient pas, même en 1080p 10 bits.
+- L'appli pèse 9 à 52 Mo de moins, mais le téléphone en tout pèse plus : un processus de plus, 79 à 135 Mo de PSS. Une part en est le code partagé d'Android, compté par moitié entre les processus.
+- Le gain est la sécurité : FFmpeg ne lit plus le film dans l'appli.
+
+**Pas vérifié :**
+- VC-1 : FFmpeg n'en encode pas, et il n'y en a pas sur ce banc.
+- La mort du processus isolé en pleine lecture : sans root, rien ne le tue de l'extérieur.
+- Android 8.0 : là, l'appli ne déclare plus ces formats au serveur, qui convertit.
+- La consommation d'énergie.
+
+## Point 7 du plan V2 : l'écart avec Jellyfin sur la RTX, mesuré en qualité (2026-12-11, soir)
+
+**Conditions.**
+- **Machine :** portable Ubuntu (Ryzen 5 5600H, RTX 3050 4 Go, pilote 620.73.04), au repos (charge sous 1 au départ, carte à 37 °C).
+- **ProtoFlix :** notre FFmpeg Linux du jour (`~/pfdev/pout`, avec 0103), et les commandes exactes du serveur de main (`banc.test`, `BANC_ARGS=1`, client `web-chromium@1`, 1080p). Le serveur choisit NVDEC, Lanczos, `tonemap_protoflix_cuda` à pic dynamique, puis NVENC `p4` au débit de la source (Forrest 3,50 Mb/s, Interstellar 5,36 Mb/s).
+- **Jellyfin :** son FFmpeg 8.1.3 (`jellyfin-ffmpeg8_8.1.3-2-resolute`, copié du paquet de Zetta, déballé sans l'installer).
+- **Sa commande est reconstruite**, car son journal du 2026-11-29 a disparu avec la réinstallation du portable. Elle reprend ce que le README en a noté : `scale_cuda` bilinéaire, `tonemap_cuda` bt2390 avec un pic de 100, NVENC `p1` à 8,4 et 8,8 Mb/s, et une image clé toutes les 72 images.
+- **Mesure :**
+  - 30 s, vidéo seule ;
+  - vitesse : 6 passes alternées, la première de Jellyfin écartée (compilation de son code CUDA à froid, 6,3 s) ;
+  - qualité : VMAF 3.2.1, chaque sortie comparée à **sa propre chaîne gardée sans perte** (FFV1). On mesure ainsi ce que perd l'encodeur, pas l'écart entre deux courbes de tons, déjà mesuré face à libplacebo.
+- Script `rtxjf.sh`, puis `rtxeq.sh` pour les réglages à débit égal ; résultats dans `~/pfdev/rtxjf`.
+
+| 30 s | Débit | VMAF | 5 % pires | 1 % pires | Durée |
+|---|---|---|---|---|---|
+| Forrest, ProtoFlix (`p4`) | 3,51 Mb/s | 97,20 | 94,36 | 93,57 | 1,81-1,83 s |
+| Forrest, Jellyfin (`p1`) | 8,44 Mb/s | 98,65 | 96,80 | 96,09 | 1,53-1,56 s |
+| Interstellar, ProtoFlix (`p4`) | 5,36 Mb/s | 98,68 | 95,89 | 95,35 | 2,25-2,28 s |
+| Interstellar, Jellyfin (`p1`) | 9,21 Mb/s | 99,05 | 96,85 | 96,07 | 1,93-1,95 s |
+
+**Notre chaîne seule, le réglage de NVENC à débit égal** (3 passes ; la première de chaque série écartée, plus lente) :
+
+| 30 s | `p4` : VMAF · 5 % · 1 % · durée | `p1` : VMAF · 5 % · 1 % · durée |
+|---|---|---|
+| Forrest à 3,5 Mb/s | **97,20 · 94,36 · 93,57** · 1,82 s | 96,25 · 91,61 · 90,56 · **1,52-1,55 s** |
+| Forrest à 8,4 Mb/s | **98,82 · 96,93 · 96,67** · 1,79-1,83 s | 98,73 · 96,66 · 95,90 · **1,53-1,56 s** |
+| Interstellar à 5,4 Mb/s | **98,67 · 95,88 · 95,31** · 2,28-2,29 s | 98,44 · 94,49 · 93,57 · **1,93-1,95 s** |
+| Interstellar à 8,8 Mb/s | **99,06 · 96,72 · 96,31** · 2,30-2,31 s | 98,99 · 96,36 · 95,70 · **1,96-1,98 s** |
+
+**Ce qu'on en tire.**
+- **L'écart de 15 à 18 % avec Jellyfin sur la RTX n'est pas une lenteur de notre chaîne : c'est `p4`.** Notre chaîne en `p1` va aussi vite que la sienne : 1,52-1,56 s contre 1,53-1,56 s sur Forrest, 1,93-1,98 s contre 1,93-1,95 s sur Interstellar. Notre décodage, notre Lanczos et nos tons à pic dynamique ne coûtent rien de visible face à sa réduction bilinéaire et à ses tons fixes.
+- **Au même débit que Jellyfin, notre image est égale ou meilleure** : 98,82 contre 98,65 sur Forrest, 99,06 contre 99,05 sur Interstellar. Jellyfin envoie 1,7 à 2,4 fois notre débit pour 0,4 à 1,5 point de VMAF de plus.
+- **À notre débit, `p4` vaut son temps** : 0,2 à 0,9 point de mieux en moyenne, et 1,4 à 2,8 points sur les 5 % pires images.
+- **Vers 8,5 Mb/s, `p4` ne rend presque plus rien** : 0,07 à 0,09 point de mieux en moyenne, 0,27 à 0,36 sur les 5 % pires, 0,61 à 0,77 sur le 1 % pire, pour 17 % de temps de carte en plus.
+- Le serveur passe à `p3` seulement à partir de 12 Mb/s, et en H.264 SDR seulement (`nvidia.go:448`). En novembre, `p3` perdait 0,8 à 2,5 points sur les pires images sous 12 Mb/s, sur huit scènes (« La qualité de p3 et p2 face à p4 »). Deux films ne suffisent pas à baisser ce seuil. Il faudrait refaire ces huit scènes à 6 et 8 Mb/s en `p1`, `p3` et `p4` avant de décider.
+
+### NVENC sur la RTX : réglages, avance, AQ, H.264 et HEVC (2026-12-11, nuit)
+
+**Conditions.**
+- Même portable, même RTX 3050.
+- **Qualité :** l'encodeur seul, à partir de notre chaîne gardée sans perte (FFV1 1080p, 30 s : Forrest, Interstellar, Heart). Paramètres communs : VBR, `-maxrate` égal au débit, `-bufsize` deux fois le débit, `-g 72 -bf 3`, `-tune hq`. VMAF 3.2.1 contre cette même chaîne sans perte.
+- **Les durées de la grille sont écartées** : deux constructions d'autres sessions tournaient en même temps sur le portable (charge jusqu'à 18). La vitesse est mesurée à part, au calme, sur la chaîne entière du serveur (plus bas).
+- Script `nvgrid.sh` ; résultats `~/pfdev/nvgrid.out`.
+
+VMAF moyen / moyenne des 5 % pires (les 1 % pires sont dans le fichier) :
+
+| Débit, film | H.264 `p1` | H.264 `p4` (aujourd'hui) | H.264 `p7` | H.264 `p4` + avance 20 + AQ | H.264 `p7` + avance 32 + AQ + 2 passes | HEVC `p1` | HEVC `p4` | HEVC `p7` + avance + AQ |
+|---|---|---|---|---|---|---|---|---|
+| 3 Mb/s, Forrest | 96,33 / 92,12 | 96,82 / 92,86 | 96,83 / 92,71 | 95,73 / 92,26 | 95,71 / 92,22 | **97,11 / 93,60** | 97,04 / 93,30 | 96,67 / 93,67 |
+| 3 Mb/s, Interstellar | 97,23 / 93,40 | 97,73 / 94,00 | 97,80 / 94,48 | 97,04 / 92,97 | 97,04 / 93,47 | **98,20 / 95,02** | 98,13 / 94,94 | 98,03 / 94,94 |
+| 3 Mb/s, Heart | 92,46 / 80,30 | 93,00 / 81,68 | 93,10 / 80,84 | 91,65 / 78,74 | 91,73 / 79,23 | **93,78 / 86,62** | 93,78 / 85,96 | 93,20 / 84,11 |
+| 5 Mb/s, Forrest | 97,92 / 95,57 | 98,15 / 95,94 | 98,16 / 96,03 | 97,61 / 95,26 | 97,60 / 95,22 | **98,25 / 96,28** | 98,21 / 96,02 | 97,95 / 95,79 |
+| 5 Mb/s, Interstellar | 98,50 / 95,64 | 98,64 / 95,87 | 98,68 / 96,07 | 98,39 / 95,67 | 98,38 / 95,51 | **98,81 / 96,34** | 98,77 / 96,16 | 98,73 / 96,24 |
+| 5 Mb/s, Heart | 94,72 / 88,46 | 95,03 / 89,15 | 95,16 / 89,02 | 93,95 / 85,83 | 94,02 / 86,53 | **95,40 / 91,67** | 95,38 / 91,15 | 94,79 / 89,28 |
+| 8 Mb/s, Forrest | 98,66 / 96,77 | 98,79 / 96,93 | 98,79 / 96,94 | 98,36 / 96,17 | 98,34 / 96,10 | **98,83 / 97,09** | 98,80 / 96,95 | 98,60 / 96,60 |
+| 8 Mb/s, Interstellar | 98,95 / 96,52 | 99,02 / 96,67 | 99,05 / 96,85 | 98,90 / 96,56 | 98,89 / 96,48 | **99,09 / 96,91** | 99,07 / 96,79 | 99,03 / 96,81 |
+| 8 Mb/s, Heart | 96,11 / 92,77 | 96,32 / 93,17 | 96,36 / 92,98 | 95,45 / 91,01 | 95,48 / 91,36 | **96,45 / 94,38** | 96,46 / 94,08 | 95,89 / 92,58 |
+
+**Vitesse, chaîne entière du serveur au calme** (`hevcspeed.sh` : NVDEC, Lanczos, nos tons CUDA, puis l'encodeur ; débit de la source, vidéo seule, 30 s, 4 passes alternées, charge 0,6 à 0,9 ; la première passe de `p4` sur Forrest, à 3,41 s, est écartée car à froid) :
+
+| 30 s | H.264 `p4` (aujourd'hui) | H.264 `p1` | **HEVC `p1`** | HEVC `p4` | Jellyfin, sa chaîne (plus haut) |
+|---|---|---|---|---|---|
+| Forrest | 1,79-1,83 s | 1,50-1,54 s | **1,51-1,53 s** | 1,87-1,89 s | 1,53-1,56 s |
+| Interstellar | 2,27-2,28 s | 1,91-1,93 s | **1,89-1,91 s** | 2,35-2,45 s | 1,93-1,95 s |
+
+**Ce qu'on en tire.**
+- **HEVC `p1` est le meilleur partout**, et à la vitesse de Jellyfin. Face à notre H.264 `p4` d'aujourd'hui, au même débit :
+  - en moyenne, +0,1 à +0,8 point ;
+  - sur les 5 % pires images, +0,2 à +4,9 points. Heart à 3 Mb/s passe de 81,7 à 86,6.
+  - Heart en HEVC `p1` à 3 Mb/s (93,8 / 86,6) vaut à peu près le H.264 `p4` à 5 Mb/s (95,0 / 89,2), avec 1,2 point de moins en moyenne et 2,5 de moins sur les pires images. **Corrigé le 2026-12-12 :** cette ligne concluait à « environ un tiers de débit en moins », à tort. À VMAF égal (interpolé sur le logarithme du débit, HEVC à 3 et 5 Mb/s), le HEVC `p1` demande 7 à 11 % de débit en moins sur Forrest, 13 à 18 % sur Heart, 19 à 23 % sur Interstellar ; à 5 % pires images égales, 12 à 15 %, 26 à 29 % et 24 %.
+  - Il prend 16 à 17 % de temps de carte en moins que notre H.264 `p4` : 1,51 contre 1,81 s, 1,90 contre 2,28 s.
+- **En HEVC, `p4` ne rend rien face à `p1`** : de −0,07 à +0,01 en moyenne, et même un peu moins sur les pires images, pour 24 % de temps en plus. Le serveur prend aujourd'hui `p4` pour le HEVC (`nvidia.go:448`).
+- **`p7` ne rend rien face à `p4`** : au plus 0,1 point en moyenne, et parfois moins sur les pires images. Faire travailler la carte davantage quand elle est libre est donc écarté.
+- **L'avance avec l'AQ spatiale et temporelle baisse le VMAF** de 0,1 à 1,4 point partout. C'est connu : VMAF compte contre l'AQ. CAMBI, la mesure des bandes, n'a pas été passé ici. L'AQ reste à juger à l'œil et au CAMBI, pas au VMAF.
+
+#### Le débit du HEVC `p1` envoyé aux clients (2026-12-12)
+
+Tiré de la grille ci-dessus, sans nouvelle mesure de qualité : le HEVC `p1` entre 5 et 8 Mb/s, interpolé sur le logarithme du débit, face au H.264 `p4` à 8 Mb/s. VMAF moyen / 5 % pires, écart au H.264 :
+
+| HEVC `p1` à | Forrest | Interstellar | Heart |
+|---|---|---|---|
+| 5,33 Mb/s (un tiers de moins) | −0,46 / −0,54 | −0,17 / −0,25 | −0,78 / −1,13 |
+| **6 Mb/s (un quart de moins)** | −0,32 / −0,34 | −0,10 / −0,11 | −0,51 / −0,45 |
+
+- **Débit plein, choix du propriétaire (2026-12-12)** : la part de 75 % ci-dessous est retirée avant la 1.3.0. À 3,75 contre 5 Mb/s, elle perdait 0,17 à 0,54 point en moyenne et jusqu'à 1,17 sur les pires images (Forrest) ; sous 3 Mb/s, rien n'est mesuré.
+- **Retenu d'abord, puis retiré** : le serveur donnait au HEVC 8 bits de NVENC trois quarts du débit de son H.264 (`Hardware.HEVCRateShare`), au seuil de 0,5 point du plan. Un tiers de moins le dépasse sur Heart.
+- Seulement à partir de Turing (capacité de calcul 7.5 ; l'encodeur de l'Ampere est le même). Le HEVC de Pascal n'a pas d'images B, il n'est pas mesuré : il garde le débit plein, comme le HDR gardé, le HEVC Main 10 SDR, l'iGPU AMD et le Pixel.
+- Le point de 6 Mb/s reste à mesurer pour de vrai sur la RTX.
+- **Ce que le navigateur annonce** : Chromium 156 (navigateur de l'appli Claude, Windows 11, GTX 1080, pilote de la tour) répond « supporté, fluide, économe » pour `hvc1.1.6.L153.B0` et `hvc1.2.4.L153.B0` en 3840×2160, et `hvc1.2.4.L123.B0` en 1080p, par `MediaSource.isTypeSupported` et `mediaCapabilities.decodingInfo`. Le web y déclare donc le HEVC 8 et 10 bits en 4K. Aucune lecture de bout en bout n'a été faite : il faut un serveur avec NVENC.

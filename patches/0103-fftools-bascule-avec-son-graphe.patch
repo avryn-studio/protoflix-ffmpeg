@@ -1,0 +1,74 @@
+diff --git a/fftools/ffmpeg_filter.c b/fftools/ffmpeg_filter.c
+--- a/fftools/ffmpeg_filter.c
++++ b/fftools/ffmpeg_filter.c
+@@ -3476,8 +3476,14 @@
+  * decode from the keyframe before the cut (5 s for 4K HEVC on a small
+  * processor). Read at most every 100 ms, from the video filter graph's
+  * thread only: whole lines, each once. A missing file is no error.
++ *
++ * ProtoFlix (0103): a line "@graph <description>" before it gives the next
++ * line's switch a whole new filter graph, for a simple graph: the tones and
++ * the scaler that precede them then run at the new size too, where the
++ * resize alone scaled their output. The description is taken as is.
+  */
+ static int64_t pf_reinit_polled, pf_reinit_offset;
++static char *pf_reinit_graph;
+ 
+ static void pf_poll_reinit_file(OutputFilterPriv *ofp, void *logctx)
+ {
+@@ -3504,9 +3510,18 @@
+         line[n - 1] = 0;
+         if (!line[0])
+             continue;
++        if (!strncmp(line, "@graph ", 7)) {
++            av_free(pf_reinit_graph);
++            pf_reinit_graph = av_strdup(line + 7);
++            continue;
++        }
+         if (parse_reinit_opts(&got, line, logctx) < 0)
+             av_log(logctx, AV_LOG_ERROR, "Ignoring reinit line: %s\n", line);
+         while (got && av_fifo_read(got, &o, 1) >= 0) {
++            if (pf_reinit_graph) {
++                av_dict_set(&o.dict, "pf_graph", pf_reinit_graph, AV_DICT_DONT_STRDUP_VAL);
++                pf_reinit_graph = NULL;
++            }
+             if (!ofp->reinit_opts_fifo &&
+                 !(ofp->reinit_opts_fifo = av_fifo_alloc2(1, sizeof(o), AV_FIFO_FLAG_AUTO_GROW))) {
+                 av_dict_free(&o.dict);
+@@ -3539,9 +3554,24 @@
+         if (ofp->reinit_opts.pts != AV_NOPTS_VALUE &&
+             ofp->reinit_opts.pts <= av_rescale_q(fgt->frame->pts, fgt->frame->time_base, AV_TIME_BASE_Q)) {
+            FrameData *fd = frame_data(fgt->frame);
++           const AVDictionaryEntry *g;
+            if (!fd)
+                return AVERROR(ENOMEM);
+ 
++           /* ProtoFlix (0103): the graph given with this switch */
++           if ((g = av_dict_get(ofp->reinit_opts.dict, "pf_graph", NULL, 0))) {
++               if (filtergraph_is_simple(fg)) {
++                   char *desc = av_strdup(g->value);
++                   if (!desc)
++                       return AVERROR(ENOMEM);
++                   av_freep(&fg->graph_desc);
++                   fg->graph_desc = desc;
++                   av_log(fg, AV_LOG_INFO, "New filter graph: %s\n", desc);
++               } else
++                   av_log(fg, AV_LOG_WARNING, "pf_graph ignored: not a simple graph\n");
++               av_dict_set(&ofp->reinit_opts.dict, "pf_graph", NULL, 0);
++           }
++
+            av_dict_free(&fd->reinit_opts);
+            ret = av_dict_copy(&fd->reinit_opts, ofp->reinit_opts.dict, 0);
+            if (ret < 0)
+diff --git a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+--- a/fftools/ffmpeg_opt.c
++++ b/fftools/ffmpeg_opt.c
+@@ -1912,7 +1912,7 @@
+         "dump video coding statistics to file" },
+     { "protoflix_reinit_file",      OPT_TYPE_FUNC,   OPT_VIDEO | OPT_FUNC_ARG | OPT_EXPERT,
+         { .func_arg = opt_protoflix_reinit_file },
+-        "read -reinit_opts lines from this file while running: the video output is resized and its encoder restarted at the time given, with nothing decoded again", "file" },
++        "read -reinit_opts lines from this file while running: the video output is resized and its encoder restarted at the time given, with nothing decoded again; a line \"@graph <filters>\" before one gives it new filters", "file" },
+     { "vstats_file",                OPT_TYPE_FUNC,   OPT_VIDEO | OPT_FUNC_ARG | OPT_EXPERT,
+         { .func_arg = opt_vstats_file },
+         "dump video coding statistics to file", "file" },

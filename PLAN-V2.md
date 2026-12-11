@@ -443,3 +443,28 @@ Comme pour `PLAN.md`, chaque étape écrit ses mesures dans `README.md`, gain ou
 - **BUILD-2, PGO et LTO : non retenues.** PGO −2 à −3 % sur le décodage 8 bits et H.264, rien en 10 bits ; LTO +3 % (plus lente). Sous le seuil de 3 % fixé par le propriétaire.
 - **F-2, rapport 1/3** : sur Zetta, `zscale` (zimg) coûte autant vers 720p que vers 1080p, environ 10 % du décodage. Un chemin 1/3 rendrait de l'ordre de 1 % de la chaîne : laissé derrière les autres.
 
+
+**Du 2026-12-02 au 2026-12-11** (mesures dans `README.md`, sections du même nom). La liste de travail transmise par « Architecture création » :
+1. **Les bandes de couleur : fait.**
+2. **Le Dolby Vision 5 en CUDA : fait.**
+3. **La réserve de FFmpeg** (une carte ouverte d'avance, `0102`) : **fusionnée** (09bee0e9).
+4. **« Jamais de pause » : fusionné** (4626c4d2).
+   - La conversion change de taille en cours de route sans relance, HDR compris (`0090`, `0091`, `0103`).
+   - Sur le N100, 2,9 à 3,1 s d'attente contre 4,3 à 5,4 s pour une relance.
+   - Lue par hls.js 1.7.4 avec le son : mêmes PTS que le témoin, un trou de 77 ms sauté en 0,1 s.
+   - **Reste :** ExoPlayer (TV ou téléphone), la mesure sur le portable, un film entier.
+5. **DEC-5, la mémoire Vulkan : fait, fusionné** (12696368).
+   - `0105` crée le DPB à couches à la taille du flux.
+   - Sur Radeon, 25 à 38 % de mémoire en moins, avec les mêmes images au bit près sur cinq films entiers.
+   - Nvidia n'est pas touché.
+   - Écartés, trop faibles : `-frame_queue_size 1`, `-extra_hw_frames 0`, `-async_depth 1`.
+6. **A-3 et A-4, les aperçus et la copie hors ligne par les tons de la lecture : faits, fusionnés** (d9fa85c8).
+   - Les aperçus vont 2 fois plus vite pour 4 fois moins de processeur. Le HLG et le DV5 y sont compris.
+   - La copie HDR va 2,2 à 3,7 fois plus vite.
+   - **Décisions du propriétaire :**
+     - `previewVersion` reste `v1`, et les aperçus faits restent. Les DV5, jamais faits, le seront au prochain passage.
+     - Le plafond de la copie est le débit de la qualité, et le poids annoncé est un plafond. Une image n'est copiée telle quelle que sous ce débit (9639f1bb).
+7. **L'écart avec Jellyfin : à faire.**
+8. **Les sous-titres PGS sur Radeon : à faire.**
+9. **Des films entiers : à faire.**
+10. **La basse priorité : à faire.**

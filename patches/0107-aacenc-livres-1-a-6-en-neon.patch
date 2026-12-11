@@ -1,0 +1,129 @@
+avcodec/aacenc : livres 1 à 6 en NEON, au bit près (SON-2)
+
+Le coût seul des livres 1 à 6 (cost_small_c) traite quatre groupes à la
+fois, un par voie (vld4q, vld2q pour les livres 5 et 6). Chaque voie fait
+les opérations du C dans le même ordre ; seule la somme et son arrêt à
+uplim vont groupe par groupe. Mêmes résultats au bit près (3 millions de
+bandes aléatoires, sorties AAC identiques). Pixel 6 Pro : 41 % plus
+rapide sur le X1, 48 % sur l'A76, 64 % sur l'A55.
+
+--- a/libavcodec/aacenc_cost_protoflix.c
++++ b/libavcodec/aacenc_cost_protoflix.c
+@@ -123,6 +123,101 @@
+     return 1;
+ }
+ 
++#if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++#include <arm_neon.h>
++
++/* ProtoFlix (2026-12-11, SON-2): books 1 to 6 in NEON, four groups (of four
++ * coefficients, or of two for books 5 and 6) at a time, one per lane, read
++ * apart by vld4q/vld2q. Each lane does the C's operations in the C's order:
++ * the level's value through a table lookup (vqtbl3q on the floats' bytes),
++ * di = t - val * IQ, rd = d0^2 + d1^2 (+ d2^2 + d3^2), then rd * lambda +
++ * curbits; only the sum and its stop at uplim go group by group, in order.
++ * The groups left over at the end of the band take the C loop. */
++static float small_vals_pad[7][12];   ///< small_vals, room for vqtbl3q's 48 bytes
++
++static av_always_inline float32x4_t small_val(const uint8x16x3_t tab, int32x4_t l)
++{
++    /* the bytes of vals[l]: 4l, 4l+1, 4l+2, 4l+3 (l <= 8) */
++    const uint8x16_t ix = vreinterpretq_u8_s32(vaddq_s32(vmulq_n_s32(l, 0x04040404),
++                                                         vdupq_n_s32(0x03020100)));
++    return vreinterpretq_f32_u8(vqtbl3q_u8(tab, ix));
++}
++
++#define SMALL_GROUPS(DIM, LDQ, LDF)                                                   \
++    for (; i + 4 * (DIM) <= size; i += 4 * (DIM)) {                                   \
++        const int32x4x##DIM##_t q = LDQ(qcoefs + i);                                  \
++        const float32x4x##DIM##_t x = LDF(in + i);                                    \
++        int32x4_t l[DIM], idx, nb;                                                    \
++        float32x4_t rd = vdupq_n_f32(0.0f);                                           \
++        float tm[4];                                                                  \
++        for (int j = 0; j < (DIM); j++)                                               \
++            l[j] = vaddq_s32(q.val[j], voff);                                         \
++        idx = l[0];                                                                   \
++        for (int j = 1; j < (DIM); j++)                                               \
++            idx = vmlaq_n_s32(l[j], idx, range);                                      \
++        nb = (int32x4_t){ sb[vgetq_lane_s32(idx, 0)], sb[vgetq_lane_s32(idx, 1)],     \
++                          sb[vgetq_lane_s32(idx, 2)], sb[vgetq_lane_s32(idx, 3)] };   \
++        for (int j = 0; j < (DIM); j++) {                                             \
++            const float32x4_t t  = sgn ? x.val[j] : vabsq_f32(x.val[j]);              \
++            const float32x4_t di = vsubq_f32(t, vmulq_n_f32(small_val(tab, l[j]), IQ)); \
++            const float32x4_t d2 = vmulq_f32(di, di);                                 \
++            if (!sgn) /* curbits += q != 0 */                                         \
++                nb = vsubq_s32(nb, vreinterpretq_s32_u32(vtstq_s32(q.val[j], q.val[j]))); \
++            /* 0 + d0^2 is d0^2: squares are never -0 */                              \
++            rd = j ? vaddq_f32(rd, d2) : d2;                                          \
++        }                                                                             \
++        vst1q_f32(tm, vaddq_f32(vmulq_n_f32(rd, lambda), vcvtq_f32_s32(nb)));         \
++        for (int p = 0; p < 4; p++) {                                                 \
++            cost += tm[p];                                                            \
++            if (cost >= uplim)                                                        \
++                return uplim;                                                         \
++        }                                                                             \
++        resbits += vaddvq_s32(nb);                                                    \
++    }
++
++static float cost_small_neon(const float *in, const int *qcoefs, int size, int cb,
++                             float IQ, float lambda, float uplim, int *bits)
++{
++    const int range = small_range[cb], off = small_off[cb];
++    const int sgn = cb != 3 && cb != 4, dim = cb < 5 ? 4 : 2;
++    const float *vals = small_vals[cb];
++    const int32_t *sb = small_bits[cb];
++    const uint8x16x3_t tab = vld1q_u8_x3((const uint8_t *)small_vals_pad[cb]);
++    const int32x4_t voff = vdupq_n_s32(off);
++    float cost = 0.0f;
++    int resbits = 0, i = 0;
++
++    if (dim == 4) {
++        SMALL_GROUPS(4, vld4q_s32, vld4q_f32)
++    } else {
++        SMALL_GROUPS(2, vld2q_s32, vld2q_f32)
++    }
++    /* the rest: cost_small_c's loop */
++    for (; i < size; i += dim) {
++        const int *q = qcoefs + i;
++        int curidx = 0, curbits;
++        float rd = 0.0f;
++        for (int j = 0; j < dim; j++)
++            curidx = curidx * range + q[j] + off;
++        curbits = sb[curidx];
++        for (int j = 0; j < dim; j++) {
++            const float t  = sgn ? in[i + j] : fabsf(in[i + j]);
++            const float di = t - vals[q[j] + off] * IQ;
++            if (!sgn)
++                curbits += q[j] != 0;
++            rd += di * di;
++        }
++        cost    += rd * lambda + curbits;
++        resbits += curbits;
++        if (cost >= uplim)
++            return uplim;
++    }
++    if (bits)
++        *bits = resbits;
++    return cost;
++}
++#endif
++
+ #if ARCH_X86 && defined(__GNUC__)
+ #include <immintrin.h>
+ 
+@@ -331,8 +426,14 @@
+ 
+ av_cold void ff_aac_cost_init_protoflix(const float *esc_pow43)
+ {
+-    if (small_init())
++    if (small_init()) {
+         ff_aac_cost_small_protoflix = cost_small_c;
++#if ARCH_AARCH64 && HAVE_INTRINSICS_NEON
++        for (int cb = 1; cb <= 6; cb++)
++            memcpy(small_vals_pad[cb], small_vals[cb], sizeof(small_vals[cb]));
++        ff_aac_cost_small_protoflix = cost_small_neon;
++#endif
++    }
+ #if ARCH_X86 && defined(__GNUC__)
+     {
+         const int flags = av_get_cpu_flags();

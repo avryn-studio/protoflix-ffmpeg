@@ -127,4 +127,69 @@ static inline int tonemap_protoflix_is_dovi5(const AVFrame *in)
            av_dovi_get_header((const AVDOVIMetadata *)sd->data)->vdr_rpu_profile == 0;
 }
 
+/*
+ * Dolby Vision profile 5's reshaping, as a table: the reshaped L'M'S' at
+ * DOVI_LUT_N points of each component's range [lo, hi], computed by the
+ * filter once for each new RPU and read by the card with trilinear
+ * interpolation (the Vulkan and CUDA filters). The curves evaluated at each
+ * pixel took an Intel N100's render engine a third of the chain's time (6 s
+ * of 30 s of 4K60 film), whether their coefficients were read from the
+ * buffer or from shared memory (2026-12-10, engine/ffmpeg/README.md). It
+ * follows the DoviMap in the same buffer, as vec4s.
+ */
+#define DOVI_LUT_N 33
+
+typedef struct DoviBuf {
+    DoviMap map;
+    float lut[DOVI_LUT_N * DOVI_LUT_N * DOVI_LUT_N][4];
+} DoviBuf;
+
+/* The cards' former dovi(), in floats: reshaped code values x (each
+ * within its [lo, hi]) to L'M'S'. */
+static inline void tonemap_protoflix_dovi_eval(const DoviMap *d, const float x[3], float out[3])
+{
+    const float t[7] = { x[0], x[1], x[2], x[0] * x[1], x[0] * x[2], x[1] * x[2], x[0] * x[1] * x[2] };
+    float o[3];
+    for (int c = 0; c < 3; c++) {
+        int i = 0;
+        for (int k = 1; k < d->pieces[c]; k++)
+            i += x[c] >= d->pivot[c][k];
+        float r;
+        if (!d->method[c][i]) {
+            r = (d->poly[c][i][2] * x[c] + d->poly[c][i][1]) * x[c] + d->poly[c][i][0];
+        } else {
+            float pw[7];
+            memcpy(pw, t, sizeof(pw));
+            r = d->mmr_const[c][i];
+            for (int j = 0; j < d->mmr_order[c][i]; j++) {
+                for (int k = 0; k < 7; k++)
+                    r += d->mmr[c][i][j][k] * pw[k];
+                for (int k = 0; k < 7; k++)
+                    pw[k] *= t[k];
+            }
+        }
+        o[c] = av_clipf(r, 0.0f, 1.0f);
+    }
+    for (int i = 0; i < 3; i++)
+        out[i] = d->m[i][0] * o[0] + d->m[i][1] * o[1] + d->m[i][2] * o[2] - d->off[i];
+}
+
+static inline void tonemap_protoflix_dovi_fill(DoviBuf *b, const DoviMap *d)
+{
+    const int n = DOVI_LUT_N;
+    b->map = *d;
+    for (int k2 = 0; k2 < n; k2++)
+        for (int k1 = 0; k1 < n; k1++)
+            for (int k0 = 0; k0 < n; k0++) {
+                const float x[3] = {
+                    d->lo[0] + (d->hi[0] - d->lo[0]) * k0 / (n - 1),
+                    d->lo[1] + (d->hi[1] - d->lo[1]) * k1 / (n - 1),
+                    d->lo[2] + (d->hi[2] - d->lo[2]) * k2 / (n - 1),
+                };
+                float *v = b->lut[(k2 * n + k1) * n + k0];
+                tonemap_protoflix_dovi_eval(d, x, v);
+                v[3] = 0;
+            }
+}
+
 #endif /* AVFILTER_TONEMAP_PROTOFLIX_DOVI_H */

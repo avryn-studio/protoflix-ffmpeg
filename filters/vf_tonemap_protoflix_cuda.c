@@ -28,9 +28,9 @@
  * as the processor's filter does it, one frame late (as the Vulkan filter):
  * each frame takes the previous frame's count, already done, so that the
  * card never waits for the processor. PQ, HLG, and Dolby Vision profile 5,
- * reshaped by each frame's RPU as the processor's filter does it, its
- * coefficients copied with the frame (vf_tonemap_protoflix_dovi.h), its peak
- * the RPU's.
+ * reshaped by each frame's RPU through the table computed here from its
+ * curves, as the Vulkan filter (vf_tonemap_protoflix_dovi.h), its peak the
+ * RPU's.
  *
  * On a laptop's RTX 3050, 4K HDR10 to 1080p: the processor's filter took most
  * of the conversion's processor time (engine/ffmpeg/README.md).
@@ -93,7 +93,11 @@ typedef struct TonemapProtoFlixCUDAContext {
      * follows an 8-byte slot (d_sum) that held the sum of the codes before
      * the processor read it from the bins: kept, the offsets stay as they were. */
     CUdeviceptr d_mem, d_pq, d_hlg, d_ootf, d_oetf, d_noise, d_hist[2], d_sum[2], d_dovi;
-    DoviMap dovi;          /* this frame's, profile 5: copied to d_dovi */
+    DoviMap dovi;          /* this frame's, profile 5 */
+    /* Its table, copied to d_dovi only when the reshaping changes (rarely
+     * within a scene): 575 KB, the curves no longer evaluated at each pixel. */
+    DoviBuf *dovi_buf;
+    int dovi_sent;
     /* The measure still running on the card, read with the next frame
      * (PLAN-V2.md, D3: it waited for the card at every frame, 2026-12-01).
      * Its bins come back into page-locked memory, so that the copy
@@ -145,6 +149,7 @@ static double stated_peak(const AVFrame *in)
 static av_cold void uninit(AVFilterContext *ctx)
 {
     TonemapProtoFlixCUDAContext *s = ctx->priv;
+    av_freep(&s->dovi_buf);
     if (s->hwctx) {
         CudaFunctions *cu = s->hwctx->internal->cuda_dl;
         CUcontext dummy;
@@ -180,7 +185,7 @@ static int upload_tables(AVFilterContext *ctx)
     /* The dither's 64x64 noise last, as the processor's dtab: (rank + 0.5) / 4096. */
     const size_t tables = (2 * npq + nootf + noetf + 64 * 64) * sizeof(float);
     const size_t meas = sizeof(unsigned long long) + 1024 * sizeof(unsigned); /* 4104: keeps 8-byte alignment */
-    const size_t total = tables + 2 * meas + sizeof(DoviMap);
+    const size_t total = tables + 2 * meas + sizeof(DoviBuf);
     float *h = av_malloc(tables);
     int ret;
     if (!h)
@@ -214,6 +219,8 @@ static int upload_tables(AVFilterContext *ctx)
             return ret;
     }
     s->d_dovi = s->d_mem + tables + 2 * meas;
+    if (!(s->dovi_buf = av_mallocz(sizeof(*s->dovi_buf))))
+        return AVERROR(ENOMEM);
     return 0;
 }
 
@@ -364,8 +371,14 @@ static int filter_frame(AVFilterLink *link, AVFrame *in)
     }
     /* Copied in the stream's order: the previous frame's kernel has read the
      * one before. From pageable memory, the call returns once it is staged. */
-    if (is_dovi && (ret = CHECK_CU(cu->cuMemcpyHtoDAsync(s->d_dovi, &s->dovi, sizeof(s->dovi), s->hwctx->stream))) < 0)
-        goto fail;
+    if (is_dovi && (!s->dovi_sent || memcmp(&s->dovi, &s->dovi_buf->map, sizeof(s->dovi)))) {
+        tonemap_protoflix_dovi_fill(s->dovi_buf, &s->dovi);
+        if ((ret = CHECK_CU(cu->cuMemcpyHtoDAsync(s->d_dovi, s->dovi_buf, sizeof(*s->dovi_buf), s->hwctx->stream))) < 0) {
+            s->dovi_sent = 0;
+            goto fail;
+        }
+        s->dovi_sent = 1;
+    }
     if (!peak && is_dovi)
         peak = dovi_peak; /* the RPU's source display */
     else if (!peak && is_hlg)

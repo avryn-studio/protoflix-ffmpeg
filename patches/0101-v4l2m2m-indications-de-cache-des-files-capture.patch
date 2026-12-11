@@ -1,0 +1,110 @@
+avcodec/v4l2m2m : indications de cache de V4L2 sur les files CAPTURE (Pixel Server, exynos_mfc)
+
+Décodeurs, option capture_cpu (1 par défaut) : à 0, seul un périphérique lit
+les images (scale_g2d en premier filtre) ; à partir du deuxième QBUF de chaque
+tampon, V4L2_BUF_FLAG_NO_CACHE_CLEAN | NO_CACHE_INVALIDATE : le noyau ne
+nettoie plus ni n'invalide 25 Mo de caches par image 4K P010. Encodeurs : le
+flux est lu (recopié) par le processeur, seul le nettoyage du QBUF saute.
+Sans effet si le pilote n'annonce pas V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS.
+
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -725,12 +725,15 @@
+     int ret;
+ 
+     avbuf->buf.flags = avbuf->flags;
++    if (avbuf->deja_file)
++        avbuf->buf.flags |= avbuf->context->indications;
+ 
+     ret = ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_QBUF, &avbuf->buf);
+     if (ret < 0)
+         return AVERROR(errno);
+ 
+     avbuf->status = V4L2BUF_IN_DRIVER;
++    avbuf->deja_file = 1;
+ 
+     return 0;
+ }
+--- a/libavcodec/v4l2_buffers.h
++++ b/libavcodec/v4l2_buffers.h
+@@ -79,6 +79,8 @@
+     int      exporte;       ///< export_fd valable
+     int      export_fd;
+ 
++    int      deja_file;     ///< déjà donné au pilote une fois (indications de cache)
++
+ } V4L2Buffer;
+ 
+ /**
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -1018,6 +1018,32 @@
+         return AVERROR(ENOMEM);
+     }
+ 
++    /*
++     * Pixel Server : maintenance des caches sur la file CAPTURE. Le processeur
++     * n'écrit jamais ces tampons : le nettoyage au QBUF (des Mo par image)
++     * n'est dû qu'au premier, pour les pages neuves. Encodeur : le flux est lu
++     * (recopié) par le processeur, l'invalidation reste. Décodeur : avec
++     * capture_cpu=0, seul un périphérique lit les images (G2D, encodeur MFC),
++     * l'invalidation de fin de décodage saute aussi ; un lecteur processeur
++     * passe alors par DMA_BUF_IOCTL_SYNC sur le dma-buf exporté (scale_g2d).
++     */
++    ctx->indications = 0;
++#if defined(V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS) && defined(V4L2_BUF_FLAG_NO_CACHE_CLEAN)
++    if (!V4L2_TYPE_IS_OUTPUT(ctx->type) && (req.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS) &&
++        s->avctx && s->avctx->codec) {
++        const V4L2m2mPriv *priv = s->priv;
++        if (!av_codec_is_decoder(s->avctx->codec))
++            ctx->indications = V4L2_BUF_FLAG_NO_CACHE_CLEAN;
++        else if (priv && !priv->capture_cpu)
++            ctx->indications = V4L2_BUF_FLAG_NO_CACHE_CLEAN | V4L2_BUF_FLAG_NO_CACHE_INVALIDATE;
++        if (ctx->indications)
++            av_log(logger(ctx), AV_LOG_VERBOSE, "%s: caches %s\n", ctx->name,
++                   ctx->indications & V4L2_BUF_FLAG_NO_CACHE_INVALIDATE ?
++                   "laissés tels quels (images lues par un périphérique)" :
++                   "nettoyés au premier QBUF seulement");
++    }
++#endif
++
+     for (i = 0; i < req.count; i++) {
+         ctx->buffers[i].context = ctx;
+         ret = ff_v4l2_buffer_initialize(&ctx->buffers[i], i);
+--- a/libavcodec/v4l2_context.h
++++ b/libavcodec/v4l2_context.h
+@@ -106,6 +106,13 @@
+     int64_t nb_direct, nb_copie;
+     int export_refuse;      ///< décodeur : VIDIOC_EXPBUF refusé, ne plus essayer
+ 
++    /**
++     * Pixel Server : indications de cache de V4L2 (V4L2_BUF_FLAG_NO_CACHE_*)
++     * posées sur une file CAPTURE à partir du deuxième QBUF de chaque tampon
++     * (le premier nettoie les pages neuves), si le pilote les accepte.
++     */
++    int indications;
++
+ } V4L2Context;
+ 
+ /**
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -88,6 +88,7 @@
+     int num_capture_buffers;
+ 
+     int output_dmabuf;         ///< Pixel Server : entrée d'encodeur importée en dma-buf
++    int capture_cpu;           ///< Pixel Server : décodeur, images lues par le processeur
+ } V4L2m2mPriv;
+ 
+ /**
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -408,6 +408,8 @@
+     V4L_M2M_DEFAULT_OPTS,
+     { "num_capture_buffers", "Number of buffers in the capture context",
+         OFFSET(num_capture_buffers), AV_OPT_TYPE_INT, {.i64 = 20}, 2, INT_MAX, FLAGS },
++    { "capture_cpu", "frames read by the CPU (0: only by a device such as scale_g2d, no cache maintenance)",
++        OFFSET(capture_cpu), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, FLAGS },
+     { NULL},
+ };
+ 

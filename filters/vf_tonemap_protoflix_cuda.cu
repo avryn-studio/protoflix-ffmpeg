@@ -58,49 +58,54 @@ __device__ static inline int index_of(float v, float steps)
     return (int)(clampf(v, 0.0f, 1.0f) * steps + 0.5f);
 }
 
+#define DOVI_LUT_N 33
+
+/* DoviBuf (vf_tonemap_protoflix_dovi.h): the map, then its table. */
+typedef struct DoviBuf {
+    DoviMap map;
+    float lut[DOVI_LUT_N * DOVI_LUT_N * DOVI_LUT_N][4];
+} DoviBuf;
+
 /*
- * Dolby Vision profile 5, as the processor's filter (its dovi()): the codes
- * reshaped by the RPU, each component by the piece of its curve it falls in,
- * a polynomial or an MMR, then to L'M'S'.
+ * Dolby Vision profile 5: the codes reshaped by the RPU, to L'M'S', read from
+ * the frame's table (computed by the filter from the RPU's curves, as the
+ * Vulkan filter) with trilinear interpolation, instead of evaluating each
+ * component's polynomial or MMR at each pixel.
  */
-__device__ static inline void dovi(const DoviMap *d, float y, float cb, float cr, float *lo, float *mo, float *so)
+__device__ static inline void dovi(const DoviBuf *b, float y, float cb, float cr, float *lo, float *mo, float *so)
 {
+    const DoviMap *d = &b->map;
     const float x[3] = {
         clampf((y * 876 + 64) * (1.0f / 1024), d->lo[0], d->hi[0]),
         clampf((cb * 896 + 512) * (1.0f / 1024), d->lo[1], d->hi[1]),
         clampf((cr * 896 + 512) * (1.0f / 1024), d->lo[2], d->hi[2]),
     };
-    const float t[7] = { x[0], x[1], x[2], x[0] * x[1], x[0] * x[2], x[1] * x[2], x[0] * x[1] * x[2] };
+    const int n = DOVI_LUT_N;
+    int i[3];
+    float w[3];
+    for (int c = 0; c < 3; c++) {
+        const float f = (x[c] - d->lo[c]) / __builtin_fmaxf(d->hi[c] - d->lo[c], 1e-6f) * (n - 1);
+        i[c] = min((int)f, n - 2);
+        w[c] = f - i[c];
+    }
+    const int at = (i[2] * n + i[1]) * n + i[0];
     float o[3];
     for (int c = 0; c < 3; c++) {
-        int i = 0;
-        for (int k = 1; k < d->pieces[c]; k++)
-            i += x[c] >= d->pivot[c][k];
-        float r;
-        if (!d->method[c][i]) {
-            r = (d->poly[c][i][2] * x[c] + d->poly[c][i][1]) * x[c] + d->poly[c][i][0];
-        } else {
-            float p[7];
-            for (int k = 0; k < 7; k++)
-                p[k] = t[k];
-            r = d->mmr_const[c][i];
-            for (int j = 0; j < d->mmr_order[c][i]; j++) {
-                for (int k = 0; k < 7; k++)
-                    r += d->mmr[c][i][j][k] * p[k];
-                for (int k = 0; k < 7; k++)
-                    p[k] *= t[k];
-            }
-        }
-        o[c] = clampf(r, 0.0f, 1.0f);
+        const float c00 = b->lut[at][c] + (b->lut[at + 1][c] - b->lut[at][c]) * w[0];
+        const float c10 = b->lut[at + n][c] + (b->lut[at + n + 1][c] - b->lut[at + n][c]) * w[0];
+        const float c01 = b->lut[at + n * n][c] + (b->lut[at + n * n + 1][c] - b->lut[at + n * n][c]) * w[0];
+        const float c11 = b->lut[at + n * n + n][c] + (b->lut[at + n * n + n + 1][c] - b->lut[at + n * n + n][c]) * w[0];
+        const float c0 = c00 + (c10 - c00) * w[1], c1 = c01 + (c11 - c01) * w[1];
+        o[c] = c0 + (c1 - c0) * w[2];
     }
-    *lo = d->m[0][0] * o[0] + d->m[0][1] * o[1] + d->m[0][2] * o[2] - d->off[0];
-    *mo = d->m[1][0] * o[0] + d->m[1][1] * o[1] + d->m[1][2] * o[2] - d->off[1];
-    *so = d->m[2][0] * o[0] + d->m[2][1] * o[1] + d->m[2][2] * o[2] - d->off[2];
+    *lo = o[0];
+    *mo = o[1];
+    *so = o[2];
 }
 
 /* Normalised luma and chroma to tone-mapped linear BT.709 RGB in [0, 1]. */
 __device__ static inline void map(float y, float cb, float cr, const float *pq, const float *hlg,
-                                  const float *ootf, const DoviMap *dv, float white, int mode,
+                                  const float *ootf, const DoviBuf *dv, float white, int mode,
                                   float *ro, float *go, float *bo)
 {
     float r, g, b;
@@ -113,9 +118,9 @@ __device__ static inline void map(float y, float cb, float cr, const float *pq, 
         l = pq[index_of(l, PQ_STEPS)];
         m = pq[index_of(m, PQ_STEPS)];
         s = pq[index_of(s, PQ_STEPS)];
-        r = __builtin_fmaxf(dv->lin[0][0] * l + dv->lin[0][1] * m + dv->lin[0][2] * s, 0.0f);
-        g = __builtin_fmaxf(dv->lin[1][0] * l + dv->lin[1][1] * m + dv->lin[1][2] * s, 0.0f);
-        b = __builtin_fmaxf(dv->lin[2][0] * l + dv->lin[2][1] * m + dv->lin[2][2] * s, 0.0f);
+        r = __builtin_fmaxf(dv->map.lin[0][0] * l + dv->map.lin[0][1] * m + dv->map.lin[0][2] * s, 0.0f);
+        g = __builtin_fmaxf(dv->map.lin[1][0] * l + dv->map.lin[1][1] * m + dv->map.lin[1][2] * s, 0.0f);
+        b = __builtin_fmaxf(dv->map.lin[2][0] * l + dv->map.lin[2][1] * m + dv->map.lin[2][2] * s, 0.0f);
     } else if (mode == MODE_HLG) {
         r = hlg[ri];
         g = hlg[gi];
@@ -155,7 +160,7 @@ __device__ static inline void map(float y, float cb, float cr, const float *pq, 
 __global__ void tonemap_protoflix_map(const unsigned short *ly, const unsigned short *luv, int ly_pitch, int luv_pitch,
                                       unsigned char *oy, unsigned char *ouv, int oy_pitch, int ouv_pitch,
                                       int width, int height, const float *pq, const float *hlg, const float *ootf,
-                                      const float *oetf, const float *noise, const DoviMap *dv, float white, int mode,
+                                      const float *oetf, const float *noise, const DoviBuf *dv, float white, int mode,
                                       int chroma, int p010, int dither)
 {
     const int bx = blockIdx.x * blockDim.x + threadIdx.x, by = blockIdx.y * blockDim.y + threadIdx.y;

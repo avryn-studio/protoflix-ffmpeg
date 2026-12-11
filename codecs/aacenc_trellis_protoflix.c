@@ -225,6 +225,34 @@ FWD(nmr_trellis_fwd_avx2, vf8, vi8, vb8, 8, _mm256_min_ps, 0, 1, 2, 3, 4, 5, 6, 
 #else
 #pragma GCC pop_options
 #endif
+
+#include <cpuid.h>
+
+/* An Intel processor made only of small cores (Atom: the N100's Gracemont,
+ * 2026-12-11): there the four-lane forward pass is faster than the eight-lane
+ * one, and the eight-lane one stays faster everywhere else. Gracemont does
+ * AVX2 in two halves of 128 bits, and the loop over k is one chain of min and
+ * blend. On the N100, 30 s of 5.1 at 640 kb/s on one thread: 1.36 s instead
+ * of 1.46 (Heart), 1.30 instead of 1.42 (Interstellar); stereo at 192 kb/s
+ * 5 to 6 % shorter. Same framemd5: each lane does the same operations in the
+ * same order either way. On Zen the eight lanes stay (3.6 times the C,
+ * against 1.4 for four). CPUID: leaf 0x1A gives the type of the core that
+ * runs it (0x20, Atom), and leaf 7 says whether the chip mixes core types
+ * (EDX bit 15): a hybrid chip keeps the eight lanes, since a thread moves
+ * between its big and small cores. */
+static int intel_small_cores_only(void)
+{
+    unsigned a, b, c, d;
+
+    if (!__get_cpuid(0, &a, &b, &c, &d) || a < 0x1A ||
+        b != 0x756e6547 || d != 0x49656e69 || c != 0x6c65746e) /* GenuineIntel */
+        return 0;
+    __cpuid_count(7, 0, a, b, c, d);
+    if (d & (1u << 15))
+        return 0;
+    __cpuid_count(0x1A, 0, a, b, c, d);
+    return (a >> 24) == 0x20;
+}
 #endif /* ARCH_X86 */
 
 #endif
@@ -239,7 +267,8 @@ av_cold void ff_aacenc_dsp_init_protoflix(AACEncDSPContext *s)
 #if ARCH_X86 && defined(__GNUC__)
     if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {
         s->nmr_trellis_step = nmr_trellis_step_avx2;
-        s->nmr_trellis_fwd  = nmr_trellis_fwd_avx2;
+        if (!intel_small_cores_only())
+            s->nmr_trellis_fwd = nmr_trellis_fwd_avx2;
     }
 #endif
 }

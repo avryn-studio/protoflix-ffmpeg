@@ -1,0 +1,223 @@
+diff --git a/libavcodec/vulkan_decode.h b/libavcodec/vulkan_decode.h
+--- a/libavcodec/vulkan_decode.h
++++ b/libavcodec/vulkan_decode.h
+@@ -46,6 +46,9 @@
+     VkVideoCapabilitiesKHR caps;
+     VkVideoDecodeCapabilitiesKHR dec_caps;
+ 
++    /* Layers of a layered DPB: the stream's need, not caps.maxDpbSlots. */
++    int dpb_layers;
++
+     /* Software-defined decoder context */
+     void *sd_ctx;
+     void (*sd_ctx_free)(struct FFVulkanDecodeShared *ctx);
+diff --git a/libavcodec/vulkan_decode.c b/libavcodec/vulkan_decode.c
+--- a/libavcodec/vulkan_decode.c
++++ b/libavcodec/vulkan_decode.c
+@@ -25,6 +25,7 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/vulkan_loader.h"
+ #include "h264dec.h"
++#include "hevc/hevcdec.h"
+ 
+ #define DECODER_IS_SDR(codec_id) \
+     (((codec_id) == AV_CODEC_ID_FFV1) || \
+@@ -1265,6 +1266,28 @@
+     return 0;
+ }
+ 
++/* The layers a layered DPB needs: one for each reference and the picture
++ * being decoded, not the driver's maximum. A 4K 10-bit layer is about 19 MB,
++ * and an AMD card asks for a layered DPB of 17, where a film needs 5 or 6
++ * (ProtoFlix). HEVC's references and current picture are at most
++ * max_dec_pic_buffering; vk_hevc_assign_layers gives them their layers, and
++ * one more is left spare. Other codecs keep the maximum. */
++static int dpb_layers(AVCodecContext *avctx, int max_slots)
++{
++    if (avctx->codec_id == AV_CODEC_ID_HEVC) {
++        const HEVCContext *h = avctx->priv_data;
++        int need = 0;
++        for (int i = 0; i < FF_ARRAY_ELEMS(h->layers); i++) {
++            const HEVCSPS *sps = h->layers[i].sps;
++            if (sps)
++                need = FFMAX(need, sps->temporal_layer[sps->max_sub_layers - 1].max_dec_pic_buffering);
++        }
++        if (need > 0)
++            return FFMIN(max_slots, need + 1);
++    }
++    return max_slots;
++}
++
+ int ff_vk_decode_init(AVCodecContext *avctx)
+ {
+     int err;
+@@ -1356,12 +1379,16 @@
+             av_assert2(ff_vk_find_struct(drm_create_pnext, VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR));
+         }
+ 
++        ctx->dpb_layers = ctx->common.layered_dpb ?
++                          dpb_layers(avctx, ctx->caps.maxDpbSlots) : 1;
++        if (ctx->common.layered_dpb)
++            av_log(avctx, AV_LOG_VERBOSE, "Layered DPB: %d layers of %d slots\n",
++                   ctx->dpb_layers, ctx->caps.maxDpbSlots);
+         err = ff_vk_video_dpb_init(s, &ctx->common, s->hwfc->format[0],
+                                    VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR,
+                                    tiling, create_pnext,
+                                    s->frames->width, s->frames->height,
+-                                   ctx->common.layered_dpb ?
+-                                   ctx->caps.maxDpbSlots : 1);
++                                   ctx->dpb_layers);
+         if (err < 0)
+             goto fail;
+ 
+diff --git a/libavcodec/vulkan_hevc.c b/libavcodec/vulkan_hevc.c
+--- a/libavcodec/vulkan_hevc.c
++++ b/libavcodec/vulkan_hevc.c
+@@ -127,6 +127,9 @@
+     /* Current picture (contd.) */
+     StdVideoDecodeH265PictureInfo   h265pic;
+     VkVideoDecodeH265PictureInfoKHR h265_pic_info;
++
++    /* Its layer in a layered DPB, plus one (0: none yet). */
++    int layer;
+ } HEVCVulkanDecodePicture;
+ 
+ static int vk_hevc_fill_pict(AVCodecContext *avctx, HEVCFrame **ref_src,
+@@ -140,9 +143,20 @@
+     FFVulkanDecodeShared *ctx = dec->shared_ctx;
+     HEVCVulkanDecodePicture *hp = pic->hwaccel_picture_private;
+     FFVulkanDecodePicture *vkpic = &hp->vp;
++    int err;
++
++    /* A layered DPB has the stream's layers only, given out to the
++     * references by vk_hevc_assign_layers, not by place in the DPB array. */
++    if (ctx->common.layered_dpb) {
++        pic_id = hp->layer - 1;
++        if (pic_id < 0 || pic_id >= ctx->dpb_layers) {
++            av_log(avctx, AV_LOG_ERROR, "No DPB layer for a picture\n");
++            return AVERROR_INVALIDDATA;
++        }
++    }
+ 
+-    int err = ff_vk_decode_prepare_frame(dec, pic->f, vkpic, is_current,
+-                                         dec->dedicated_dpb);
++    err = ff_vk_decode_prepare_frame(dec, pic->f, vkpic, is_current,
++                                     dec->dedicated_dpb);
+     if (err < 0)
+         return err;
+ 
+@@ -716,6 +730,65 @@
+     return 0;
+ }
+ 
++/* Layers of a layered DPB (ProtoFlix): one for each reference and the
++ * current picture. A reference keeps its layer as long as it is one; the
++ * current picture takes the first one free, as does a reference the decoder
++ * made up for a missing one (never decoded here). The decoder's DPB array
++ * also holds pictures only waiting to be output, more of them than the
++ * stream announces where a stream is cut: those need no layer. */
++/* The DPB slot of a reference: its layer in a layered DPB, else its place
++ * in the decoder's DPB array. */
++static int vk_hevc_slot(const FFVulkanDecodeShared *shared, const HEVCFrame *ref, int place)
++{
++    const HEVCVulkanDecodePicture *hp = ref->hwaccel_picture_private;
++    return shared->common.layered_dpb ? hp->layer - 1 : place;
++}
++
++static int vk_hevc_take_layer(AVCodecContext *avctx, HEVCVulkanDecodePicture *hp,
++                              uint32_t *used, int layers)
++{
++    for (int j = 0; j < layers; j++) {
++        if (!(*used & (1u << j))) {
++            *used    |= 1u << j;
++            hp->layer = j + 1;
++            return 0;
++        }
++    }
++    av_log(avctx, AV_LOG_ERROR, "More references than the %d DPB layers\n", layers);
++    return AVERROR_INVALIDDATA;
++}
++
++static int vk_hevc_assign_layers(AVCodecContext *avctx, HEVCLayerContext *l,
++                                 HEVCFrame *pic, int layers)
++{
++    uint32_t used = 0;
++    int err;
++
++    layers = FFMIN(layers, 32);
++    /* References keep their layer, unless out of range or taken twice. */
++    for (int i = 0; i < FF_ARRAY_ELEMS(l->DPB); i++) {
++        HEVCFrame *f = &l->DPB[i];
++        HEVCVulkanDecodePicture *hp = f->hwaccel_picture_private;
++        if (f == pic || !hp || !(f->flags & (HEVC_FRAME_FLAG_SHORT_REF | HEVC_FRAME_FLAG_LONG_REF)))
++            continue;
++        if (hp->layer > 0 && hp->layer <= layers && !(used & (1u << (hp->layer - 1))))
++            used |= 1u << (hp->layer - 1);
++        else
++            hp->layer = 0;
++    }
++    /* Those without one (made up for a missing reference) take a free one. */
++    for (int i = 0; i < FF_ARRAY_ELEMS(l->DPB); i++) {
++        HEVCFrame *f = &l->DPB[i];
++        HEVCVulkanDecodePicture *hp = f->hwaccel_picture_private;
++        if (f == pic || !hp || hp->layer ||
++            !(f->flags & (HEVC_FRAME_FLAG_SHORT_REF | HEVC_FRAME_FLAG_LONG_REF)))
++            continue;
++        if ((err = vk_hevc_take_layer(avctx, hp, &used, layers)) < 0)
++            return err;
++    }
++    return vk_hevc_take_layer(avctx, pic->hwaccel_picture_private, &used, layers);
++}
++
+ static int vk_hevc_start_frame(AVCodecContext          *avctx,
+                                av_unused const AVBufferRef *buffer_ref,
+                                av_unused const uint8_t *buffer,
+@@ -728,6 +801,8 @@
+     HEVCFrame *pic = h->cur_frame;
+     HEVCVulkanDecodePicture *hp = pic->hwaccel_picture_private;
+     FFVulkanDecodePicture *vp = &hp->vp;
++    const FFVulkanDecodeContext *dec = avctx->internal->hwaccel_priv_data;
++    const FFVulkanDecodeShared *shared = dec->shared_ctx;
+     const HEVCPPS *pps = h->pps;
+     const HEVCSPS *sps = pps->sps;
+     int nb_refs = 0;
+@@ -748,6 +823,12 @@
+                                          h->sh.short_term_ref_pic_set_size : 0,
+     };
+ 
++    if (shared->common.layered_dpb) {
++        err = vk_hevc_assign_layers(avctx, l, pic, shared->dpb_layers);
++        if (err < 0)
++            return err;
++    }
++
+     /* Fill in references */
+     for (int i = 0; i < FF_ARRAY_ELEMS(l->DPB); i++) {
+         const HEVCFrame *ref = &l->DPB[i];
+@@ -794,7 +875,7 @@
+         for (int j = 0; j < FF_ARRAY_ELEMS(l->DPB); j++) {
+             const HEVCFrame *ref = &l->DPB[j];
+             if (ref == frame) {
+-                hp->h265pic.RefPicSetStCurrBefore[i] = j;
++                hp->h265pic.RefPicSetStCurrBefore[i] = vk_hevc_slot(shared, ref, j);
+                 break;
+             }
+         }
+@@ -805,7 +886,7 @@
+         for (int j = 0; j < FF_ARRAY_ELEMS(l->DPB); j++) {
+             const HEVCFrame *ref = &l->DPB[j];
+             if (ref == frame) {
+-                hp->h265pic.RefPicSetStCurrAfter[i] = j;
++                hp->h265pic.RefPicSetStCurrAfter[i] = vk_hevc_slot(shared, ref, j);
+                 break;
+             }
+         }
+@@ -816,7 +897,7 @@
+         for (int j = 0; j < FF_ARRAY_ELEMS(l->DPB); j++) {
+             const HEVCFrame *ref = &l->DPB[j];
+             if (ref == frame) {
+-                hp->h265pic.RefPicSetLtCurr[i] = j;
++                hp->h265pic.RefPicSetLtCurr[i] = vk_hevc_slot(shared, ref, j);
+                 break;
+             }
+         }
