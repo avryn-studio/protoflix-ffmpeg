@@ -1,0 +1,425 @@
+avcodec/aacenc : nmr, moins de calculs, et la recherche courte par défaut
+
+- Un candidat d'une courbe (ff_aac_curve_protoflix, x86-64) : quantifié,
+  sa distorsion et ses bits en une passe. Ils étaient dans une même somme,
+  code par code, dont on retirait ensuite les bits. La distorsion perd un
+  arrondi : ce n'est plus le même calcul au bit près, mais un plus juste.
+- La grille grossière part du facteur d'échelle de la trame d'avant, et
+  s'arrête de chaque côté dès qu'un candidat ne peut plus gagner, pour les
+  lambdas que le couloir du débit permet. Grille entière sans passé, en
+  débit variable, ou quand deux bandes ne pourraient plus se suivre.
+- Le choix des livres compte les bits de tous les livres en une passe.
+- Les puissances 3/4 d'un canal ne sont calculées qu'une fois, au lieu de
+  trois.
+- aac_nmr_speed vaut 4 par défaut, au lieu de 0 : la passe fine cherche à
+  quatre pas du choix grossier, au lieu de huit. 0 garde la recherche longue.
+
+Mesures : engine/ffmpeg/README.md, 2026-12-12.
+
+--- a/libavcodec/aaccoder.c
++++ b/libavcodec/aaccoder.c
+@@ -477,10 +477,10 @@
+ }
+ 
+ static inline void quantize_and_encode_band(struct AACEncContext *s, PutBitContext *pb,
+-                                            const float *in, float *out, int size, int scale_idx,
++                                            const float *in, float *out, const float *scaled, int size, int scale_idx,
+                                             int cb, const float lambda, int rtz)
+ {
+-    (rtz ? quantize_and_encode_band_cost_rtz_arr : quantize_and_encode_band_cost_arr)[cb](s, pb, in, out, NULL, size, scale_idx, cb,
++    (rtz ? quantize_and_encode_band_cost_rtz_arr : quantize_and_encode_band_cost_arr)[cb](s, pb, in, out, scaled, size, scale_idx, cb,
+                                      lambda, INFINITY, NULL, NULL);
+ }
+ 
+--- a/libavcodec/aaccoder_nmr.h
++++ b/libavcodec/aaccoder_nmr.h
+@@ -278,55 +278,123 @@
+     int w, g, start, lo, step, maxn, ncand;
+     int plo, pstep, pn;
+     float invthr, maxval, tnsg;
++    int hint;               /* (0111) the coarse grid: where to start, */
++    float lam_lo, lam_hi;   /* and the lambdas to expect; 0: the whole grid */
+ } NMRCurveJob;
+ 
+-static void nmr_curve_job(AACEncContext *s, NMRCurveJob *j)
++/* ProtoFlix: one candidate, scalefactor sf with book cb: its distortion over
++ * the threshold, and its bits */
++static av_always_inline float nmr_curve_cand(AACEncContext *s, const NMRCurveJob *j,
++                                             int size, int glen, int sf, int cb, int *bits)
+ {
+-    SingleChannelElement *sce = j->sce;
+-    const int size = sce->ics.swb_sizes[j->g], glen = sce->ics.group_len[j->w];
+-    float keep_nd[NMR_NCAND];
+-    int keep_nb[NMR_NCAND], keep_o[NMR_NCAND];
+-    int nk = 0, ki = 0, ncand = 0;
++    const float *in = j->sce->coeffs + j->start, *scaled = j->scoefs + j->start;
++    float dist = 0.0f, v;
++    int btot = 0;
+ 
+-    /* the coarse candidates on this grid, saved before the rows are rewritten */
+-    for (int q = 0; q < j->pn; q++) {
+-        int d = j->plo + q*j->pstep - j->lo;
+-        if (d >= 0 && d % j->step == 0 && d / j->step < j->maxn) {
+-            keep_o[nk]  = d / j->step;
+-            keep_nd[nk] = j->nd[q];
+-            keep_nb[nk] = j->nb[q];
+-            nk++;
+-        }
+-    }
+-    for (int o = 0; o < j->maxn && j->lo + o*j->step <= SCALE_MAX_POS; o++) {
+-        int sf = j->lo + o*j->step, btot = 0, cb = find_min_book(j->maxval, sf);
+-        float dist = 0.0f, v;
+-        if (cb <= 0)
+-            break;
+-        while (ki < nk && keep_o[ki] < o)
+-            ki++;
+-        if (ki < nk && keep_o[ki] == o) {
+-            j->nd[ncand] = keep_nd[ki];
+-            j->nb[ncand] = keep_nb[ki];
+-            ncand++;
+-            continue;
++    if (ff_aac_curve_protoflix) {
++        /* (0111) the distortion and the bits apart */
++        for (int w2 = 0; w2 < glen; w2++) {
++            float d;
++            btot += ff_aac_curve_protoflix(in + w2*128, scaled + w2*128, size, sf, cb, j->maxval, &d);
++            dist += d;
+         }
++        v = dist * j->invthr;
++    } else {
+         for (int w2 = 0; w2 < glen; w2++) {
+             int bb;
+             /* no energy asked: the cost-only path skips its sum */
+-            dist += quantize_band_cost(s, sce->coeffs + j->start + w2*128,
+-                                       j->scoefs + j->start + w2*128, size,
++            dist += quantize_band_cost(s, in + w2*128, scaled + w2*128, size,
+                                        sf, cb, 1.0f, INFINITY, &bb, NULL);
+             btot += bb;
+         }
+         v = (dist - btot) * j->invthr;
+-        if (j->tnsg > 1.0f)
+-            v *= j->tnsg;
+-        j->nd[ncand] = v;
+-        j->nb[ncand] = btot;
+-        ncand++;
+     }
+-    j->ncand = ncand;
++    *bits = btot;
++    return j->tnsg > 1.0f ? v * j->tnsg : v;
++}
++
++/* ProtoFlix (0111): the coarse grid, from the band's scalefactor of the last
++ * frame outwards, for a lambda known to stay in [lam_lo, lam_hi]. A band pays
++ * at most NMR_EDGE_BITS for its two scalefactor differences, so a candidate
++ * whose own cost is above another's by more than that never wins. Going finer
++ * the bits only grow: stop when they alone, at lam_lo, are too dear. Going
++ * coarser the distortion grows: stop when it alone, at lam_hi, is. */
++#define NMR_EDGE_BITS 38
++static void nmr_curve_around(AACEncContext *s, NMRCurveJob *j)
++{
++    const int size = j->sce->ics.swb_sizes[j->g], glen = j->sce->ics.group_len[j->w];
++    const int omax = FFMIN(j->maxn - 1, (SCALE_MAX_POS - j->lo) / j->step);
++    float nd[NMR_NCAND], least_lo, least_hi;
++    int nb[NMR_NCAND], first, last, cb;
++    int o = av_clip((j->hint - j->lo + j->step / 2) / j->step, 0, omax);
++
++    while ((cb = find_min_book(j->maxval, j->lo + o*j->step)) <= 0 && o > 0)
++        o--;
++    nd[o] = nmr_curve_cand(s, j, size, glen, j->lo + o*j->step, cb, &nb[o]);
++    first = last = o;
++    least_lo = nd[o] + j->lam_lo * (nb[o] + NMR_EDGE_BITS);
++    least_hi = nd[o] + j->lam_hi * (nb[o] + NMR_EDGE_BITS);
++    for (o = first - 1; o >= 0; o--) {
++        cb = find_min_book(j->maxval, j->lo + o*j->step);
++        nd[o] = nmr_curve_cand(s, j, size, glen, j->lo + o*j->step, cb, &nb[o]);
++        if (j->lam_lo * nb[o] > least_lo)
++            break;
++        least_lo = FFMIN(least_lo, nd[o] + j->lam_lo * (nb[o] + NMR_EDGE_BITS));
++        least_hi = FFMIN(least_hi, nd[o] + j->lam_hi * (nb[o] + NMR_EDGE_BITS));
++        first = o;
++    }
++    for (o = last + 1; o <= omax; o++) {
++        cb = find_min_book(j->maxval, j->lo + o*j->step);
++        if (cb <= 0)
++            break;
++        nd[o] = nmr_curve_cand(s, j, size, glen, j->lo + o*j->step, cb, &nb[o]);
++        if (nd[o] > least_hi)
++            break;
++        least_hi = FFMIN(least_hi, nd[o] + j->lam_hi * (nb[o] + NMR_EDGE_BITS));
++        last = o;
++    }
++    j->ncand = last - first + 1;
++    memcpy(j->nd, nd + first, j->ncand * sizeof(*nd));
++    memcpy(j->nb, nb + first, j->ncand * sizeof(*nb));
++    j->lo += first * j->step;
++}
++
++static void nmr_curve_job(AACEncContext *s, NMRCurveJob *j)
++{
++    const int size = j->sce->ics.swb_sizes[j->g], glen = j->sce->ics.group_len[j->w];
++    float keep_nd[NMR_NCAND];
++    int keep_nb[NMR_NCAND], keep_o[NMR_NCAND + 1];
++    int nk = 0, ki = 0, o;
++
++    if (j->lam_hi > 0.0f) {
++        nmr_curve_around(s, j);
++        return;
++    }
++    /* the coarse candidates on this grid (step 1), saved before the rows are
++     * rewritten */
++    for (int q = j->pn && j->lo > j->plo ? (j->lo - j->plo + j->pstep - 1) / j->pstep : 0; q < j->pn; q++) {
++        const int d = j->plo + q*j->pstep - j->lo;
++        if (d >= j->maxn)
++            break;
++        keep_o[nk]  = d;
++        keep_nd[nk] = j->nd[q];
++        keep_nb[nk] = j->nb[q];
++        nk++;
++    }
++    keep_o[nk] = -1;
++    for (o = 0; o < j->maxn && j->lo + o*j->step <= SCALE_MAX_POS; o++) {
++        const int sf = j->lo + o*j->step, cb = find_min_book(j->maxval, sf);
++        if (cb <= 0)
++            break;
++        if (keep_o[ki] == o) {
++            j->nd[o] = keep_nd[ki];
++            j->nb[o] = keep_nb[ki];
++            ki++;
++            continue;
++        }
++        j->nd[o] = nmr_curve_cand(s, j, size, glen, sf, cb, &j->nb[o]);
++    }
++    j->ncand = o;
+ }
+ 
+ static void nmr_curve_worker(void *priv, int job, int thread)
+@@ -364,7 +432,8 @@
+  * allocation law, zero decisions, and the PASS 1 coarse candidate curves.
+  * Returns the coded-band count; 0 = nothing codeable (caller bails). */
+ static int nmr_setup_channel(AVCodecContext *avctx, AACEncContext *s,
+-                             SingleChannelElement *sce, NMRSlot *t)
++                             SingleChannelElement *sce, NMRSlot *t,
++                             float lam_lo, float lam_hi)
+ {
+     float (*nd)[NMR_NCAND] = s->nmr->nd[t->si];
+     int   (*nb)[NMR_NCAND] = s->nmr->nb[t->si];
+@@ -540,6 +609,9 @@
+ 
+     /* ProtoFlix: the slot's own pow34 spectrum, kept for the refining pass */
+     s->aacdsp.abs_pow34(scoefs, sce->coeffs, 1024);
++    s->nmr->scoefs_ch[t->si]  = s->cur_channel + 1;
++    if (s->nmr->scoefs_ch[!t->si] == s->cur_channel + 1)
++        s->nmr->scoefs_ch[!t->si] = 0;
+ 
+     /* TNS synthesis gain per band: the decoder re-amplifies residual-domain
+      * quantization noise by the whitening gain (shorts only). */
+@@ -581,6 +653,8 @@
+      * (the lambda search runs on this cheap grid, PASS 2 refines the winner) */
+     {
+         NMRCurveJob jobs[128];
++        /* ProtoFlix (0111): the last frame's scalefactors, of the same windows */
++        const uint8_t *hint = s->nmr->sf_prev[s->cur_channel & 15][t->is8];
+         for (int w = 0; w < sce->ics.num_windows; w += sce->ics.group_len[w]) {
+             int start = w*128;
+             for (int g = 0; g < sce->ics.num_swb; g++) {
+@@ -595,7 +669,10 @@
+                                                     .w = w, .g = g, .start = start, .lo = lo,
+                                                     .step = cstep, .maxn = NMR_NCAND,
+                                                     .invthr = invthr, .maxval = t->maxvals[w*16+g],
+-                                                    .tnsg = t->tnsg[w*16+g] };
++                                                    .tnsg = t->tnsg[w*16+g],
++                                                    .hint = hint[w*16+g],
++                                                    .lam_lo = lam_lo,
++                                                    .lam_hi = hint[w*16+g] ? lam_hi : 0.0f };
+                     if (ncand == 0) {
+                         /* nothing codeable: drop the group band incl. subwindow
+                          * flags (group flag is re-derived by ANDing) */
+@@ -614,8 +691,26 @@
+             }
+         }
+         nmr_run_curves(s, jobs, nbnd);
+-        for (int b = 0; b < nbnd; b++)
++        if (lam_hi > 0.0f && nbnd) {
++            /* any two bands must still be able to follow each other: else the
++             * whole grid, as without bounds */
++            int top = 0, bottom = SCALE_MAX_POS;
++            for (int b = 0; b < nbnd; b++) {
++                top    = FFMAX(top, jobs[b].lo);
++                bottom = FFMIN(bottom, jobs[b].lo + (jobs[b].ncand - 1)*cstep);
++            }
++            if (top - bottom > SCALE_MAX_DIFF) {
++                for (int b = 0; b < nbnd; b++) {
++                    jobs[b].lo     = t->blo[b];
++                    jobs[b].lam_hi = 0.0f;
++                }
++                nmr_run_curves(s, jobs, nbnd);
++            }
++        }
++        for (int b = 0; b < nbnd; b++) {
++            t->blo[b] = jobs[b].lo;
+             t->bnc[b] = jobs[b].ncand;
++        }
+     }
+     t->nbnd = nbnd;
+     for (int b = 0; b < nbnd; b++) {
+@@ -763,6 +858,7 @@
+             sce->pns_ener[bi]  = t->pener[bi] * FFMIN(1.0f, t->pspread[bi]*t->pspread[bi]);
+         } else {
+             sce->sf_idx[bi] = av_clip(t->blo[b] + t->chosen[b]*NMR_STEP, 0, SCALE_MAX_POS);
++            s->nmr->sf_prev[t->cur_ch & 15][t->is8][bi] = sce->sf_idx[bi];
+         }
+     }
+ 
+@@ -1473,7 +1569,7 @@
+     int rc_rate_frame = avctx->bit_rate * 1024.0 / avctx->sample_rate;
+     int rc_bmax = FFMIN(FFMAX(6144 * s->channels - rc_rate_frame, 256), NMR_CBR_BUF * s->channels);
+ 
+-    int rc_global, defer;
++    int rc_global, defer, ncoded;
+     NMRSlot *t;
+ 
+     s->nmr->counted[s->cur_channel] = 0;
+@@ -1639,7 +1735,20 @@
+     t = &n->slot[(defer && n->pending) ? 1 : 0];
+     t->si = (defer && n->pending) ? 1 : 0;
+ 
+-    if (!nmr_setup_channel(avctx, s, sce, t)) {
++    {
++        /* ProtoFlix (0111): where nmr_solve_group's lambda can be on the coarse
++         * grid: its corridor, its burst, and 32 times coarser for the caps.
++         * Not on a retry after an overflow, which may need anything. */
++        float lam_lo = 0.0f, lam_hi = 0.0f;
++        if (rc_global && lambda >= 120.0f) {
++            const float cen = n->lam_rc * exp2f(-NMR_RC_K_CBR * n->rc_fill /
++                                                (float)(avctx->bit_rate * 1024.0 / avctx->sample_rate));
++            lam_lo = cen / NMR_RC_CORR / FFMAX(n->run_burst, 1.0f);
++            lam_hi = cen * NMR_RC_CORR * 32.0f;
++        }
++        ncoded = nmr_setup_channel(avctx, s, sce, t, lam_lo, lam_hi);
++    }
++    if (!ncoded) {
+         nmr_bail_channel(sce);
+         t->nbnd = t->nact = 0;
+     }
+--- a/libavcodec/aaccoder_trellis.h
++++ b/libavcodec/aaccoder_trellis.h
+@@ -69,8 +69,9 @@
+     int stackrun[120], stackcb[120], stack_len;
+     float next_minbits = INFINITY;
+     int next_mincb = 0;
++    int all[12], books;
+ 
+-    s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
++    /* ProtoFlix (0111): s->scoefs is the channel's already (aacenc.c) */
+     start = win*128;
+     for (cb = 0; cb < CB_TOT_ALL; cb++) {
+         path[0][cb].cost     = run_bits+4;
+@@ -113,6 +114,19 @@
+                 path[swb+1][cb].prev_idx = -1;
+                 path[swb+1][cb].run = 0;
+             }
++            /* ProtoFlix (0111): all the books at once. An escape only
++             * exists when the first book is 11, which is then the only one */
++            books = ff_aac_book_bits_protoflix && startcb > 0 && startcb < 11;
++            if (books) {
++                memset(all, 0, sizeof(all));
++                for (w = 0; w < group_len; w++) {
++                    int one[12];
++                    ff_aac_book_bits_protoflix(&sce->coeffs[start + w*128], &s->scoefs[start + w*128],
++                                               size, sce->sf_idx[win*16+swb], startcb, one);
++                    for (cb = startcb; cb < 12; cb++)
++                        all[cb] += one[cb];
++                }
++            }
+             for (cb = startcb; cb < CB_TOT_ALL; cb++) {
+                 float cost_stay_here, cost_get_here;
+                 float bits = 0.0f;
+@@ -122,7 +136,9 @@
+                     path[swb+1][cb].run = 0;
+                     continue;
+                 }
+-                for (w = 0; w < group_len; w++) {
++                if (books && cb < 12)
++                    bits = all[cb];
++                else for (w = 0; w < group_len; w++) {
+                     bits += quantize_band_cost_bits(s, &sce->coeffs[start + w*128],
+                                                &s->scoefs[start + w*128], size,
+                                                sce->sf_idx[win*16+swb],
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -1470,7 +1470,7 @@
+             for (w2 = w; w2 < w + sce->ics.group_len[w]; w2++) {
+                 s->coder->quantize_and_encode_band(s, &s->pb,
+                                                    &sce->coeffs[start + w2*128],
+-                                                   NULL, sce->ics.swb_sizes[i],
++                                                   NULL, &s->scoefs[start + w2*128], sce->ics.swb_sizes[i],
+                                                    sce->sf_idx[w*16 + i],
+                                                    sce->band_type[w*16 + i],
+                                                    s->lambda,
+@@ -1508,6 +1508,14 @@
+                                      SingleChannelElement *sce,
+                                      int common_window)
+ {
++    /* ProtoFlix (0111): the channel's pow34 spectrum, once for the choice of the
++     * books and for the spectrum; the nmr coder already has it */
++    const int si = !s->nmr ? -1 : s->nmr->scoefs_ch[0] == s->cur_channel + 1 ? 0 :
++                                  s->nmr->scoefs_ch[1] == s->cur_channel + 1 ? 1 : -1;
++    if (si >= 0)
++        memcpy(s->scoefs, s->nmr->scoefs[si], sizeof(s->scoefs));
++    else
++        s->aacdsp.abs_pow34(s->scoefs, sce->coeffs, 1024);
+     put_bits(&s->pb, 8, sce->sf_idx[0]);
+     if (!common_window)
+         put_ics_info(s, &sce->ics);
+@@ -2433,7 +2441,7 @@
+     {"aac_rc", "Rate-control mode (NMR coder)", offsetof(AACEncContext, options.rc), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 1, AACENC_FLAGS, .unit = "aac_rc"},
+         {"cbr", "Constant bitrate (corridor + leaky bucket)", 0, AV_OPT_TYPE_CONST, {.i64 = 0}, INT_MIN, INT_MAX, AACENC_FLAGS, .unit = "aac_rc"},
+         {"abr", "Average bitrate (constant-quality target, slow rate servo)", 0, AV_OPT_TYPE_CONST, {.i64 = 1}, INT_MIN, INT_MAX, AACENC_FLAGS, .unit = "aac_rc"},
+-    {"aac_nmr_speed", "NMR coder speed level: 0 = slowest/best, higher trades quality for speed", offsetof(AACEncContext, options.nmr_speed), AV_OPT_TYPE_INT, {.i64 = 0}, 0, 4, AACENC_FLAGS},
++    {"aac_nmr_speed", "NMR coder speed level: 0 = slowest/best, higher trades quality for speed", offsetof(AACEncContext, options.nmr_speed), AV_OPT_TYPE_INT, {.i64 = 4}, 0, 4, AACENC_FLAGS},
+     {"aac_allow_71wide", "Allow non-PCE use of 7.1(wide) channel layout", offsetof(AACEncContext, options.allow_71wide), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, AACENC_FLAGS},
+     FF_AAC_PROFILE_OPTS
+     {NULL}
+--- a/libavcodec/aacenc.h
++++ b/libavcodec/aacenc.h
+@@ -146,7 +146,7 @@
+                                   SingleChannelElement *sce, const float lambda);
+     void (*encode_window_bands_info)(struct AACEncContext *s, SingleChannelElement *sce,
+                                      int win, int group_len, const float lambda);
+-    void (*quantize_and_encode_band)(struct AACEncContext *s, PutBitContext *pb, const float *in, float *out, int size,
++    void (*quantize_and_encode_band)(struct AACEncContext *s, PutBitContext *pb, const float *in, float *out, const float *scaled, int size,
+                                      int scale_idx, int cb, const float lambda, int rtz);
+     void (*encode_tns_info)(struct AACEncContext *s, SingleChannelElement *sce);
+     void (*apply_tns_filt)(struct AACEncContext *s, SingleChannelElement *sce);
+@@ -172,6 +172,15 @@
+                                         float IQ, float lambda, float uplim, int *bits);
+ extern ff_aac_cost_pairs_func ff_aac_cost_pairs_protoflix;
+ extern ff_aac_cost_small_func ff_aac_cost_small_protoflix;
++/* ProtoFlix (0111): one candidate of a band's curve in the nmr coder, sf with
++ * book cb: its bits, and the sum of the squared errors in *dist. NULL: the two
++ * costs above, the distortion and the bits in one sum. */
++typedef int (*ff_aac_curve_func)(const float *in, const float *scaled, int size, int sf, int cb, float maxval, float *dist);
++extern ff_aac_curve_func ff_aac_curve_protoflix;
++/* ProtoFlix (0111): a band's bits in the books cbmin (1 to 10) to 11, in
++ * bits[cb]; its levels are the largest book's at most 12 */
++typedef void (*ff_aac_book_bits_func)(const float *in, const float *scaled, int size, int sf, int cbmin, int *bits);
++extern ff_aac_book_bits_func ff_aac_book_bits_protoflix;
+ void ff_aac_cost_init_protoflix(const float *esc_pow43);
+ /* ProtoFlix: the threads of the band curves (aacenc.c): runs fn(priv, job,
+  * thread) for job in [0, nb_jobs), the calling thread included (thread 0);
+@@ -228,6 +237,7 @@
+     DECLARE_ALIGNED(32, float, scoefs)[2][1024]; ///< ProtoFlix: pow34 spectrum per pair slot
+     float nd[2][128][NMR_NCAND];                 ///< dist / threshold per candidate, per pair slot
+     int   nb[2][128][NMR_NCAND];                 ///< spectral bits per candidate, per pair slot
++    int   scoefs_ch[2];                          ///< ProtoFlix (0111): the channel + 1 each of them holds
+     NMRSlot slot[2];                             ///< pair slots (solo solves use slot 0)
+     int   pair;                                  ///< current element is a CPE: pool the pair budget
+     int   rc_gl;                                 ///< rc_global latched at frame start: the corridor bootstrap must not flip the CPE defer logic between channels of one frame
+@@ -248,6 +258,7 @@
+     float   sema_es[16][128];                     ///< smoothed side energy per band (stereo-decision EMA)
+     float   sema_em[16][128];                     ///< smoothed mid energy per band
+     float   sema_img[16][128];                    ///< smoothed I/S image-error/mask ratio per band
++    uint8_t sf_prev[16][2][128];                 ///< ProtoFlix (0111): last scalefactor of each band, long and short frames apart, 0 = none
+     float lam[16];                               ///< per-channel operating lambda of the previous frame, 0 = none yet
+     int   counted[16];                           ///< per-channel bits the trellis accounted for in the last solve
+     float side_ema;                              ///< running estimate of real-minus-counted bits per frame

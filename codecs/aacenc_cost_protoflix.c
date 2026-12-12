@@ -55,6 +55,7 @@
 #include "libavutil/cpu.h"
 #include "aactab.h"
 #include "aacenc.h"
+#include "aacenc_utils.h"
 
 ff_aac_cost_pairs_func ff_aac_cost_pairs_protoflix;
 ff_aac_cost_small_func ff_aac_cost_small_protoflix;
@@ -520,6 +521,387 @@ float cost_small_tab_sse(const float *in, const int *qcoefs, int size, int cb,
 #endif /* ARCH_X86_64 */
 #endif
 
+/* One candidate of a band's curve (nmr_curve_job, patch 0111, 2026-12-12):
+ * quantized, its distortion and its bits in one pass, and apart. The encoder
+ * added both into one sum, code by code, then took the bits off again: each
+ * addition waited for the one before, and the distortion kept the rounding of
+ * the larger sum. Here the distortion goes in eight sums, coefficient i in sum
+ * i % 8, and the bits apart. Not the same result to the bit, a closer one. The
+ * C below and the vectors add in the same order: the same result on every x86.
+ * An escape's level comes from scaled * Q34, without the two square roots:
+ * what is written in the file still comes from them. */
+ff_aac_curve_func ff_aac_curve_protoflix;
+
+#if ARCH_X86_64 && defined(__GNUC__)
+static const uint8_t curve_maxval[12] = { 0, 1, 1, 2, 2, 4, 4, 7, 7, 12, 12, 16 };
+/* books 5 to 11: |v0|, |v1|, the code's bits with its signs, 0 */
+static DECLARE_ALIGNED(16, float, curve_pair)[12][17 * 17][4];
+/* books 1 to 4: the magnitudes; the bits apart */
+static DECLARE_ALIGNED(16, float, curve_quad)[5][81][4];
+static int32_t curve_quad_bits[5][81];
+
+/* book 11: for each level, its value and the bits that are its own (its sign,
+ * its escape); then the code's bits, per pair. A level of 8191 is left to the
+ * code that clips. */
+static DECLARE_ALIGNED(16, float, curve_esc)[8192][2];
+static int32_t curve_esc_bits[17 * 17];
+
+static av_cold void curve_init(void)
+{
+    for (int l = 0; l < 8192; l++) {
+        curve_esc[l][0] = l < 16 ? pair_vals[11][l] : esc_pow43_tab[l];
+        curve_esc[l][1] = l < 16 ? l != 0 : av_log2(l) * 2 - 3 + 1;
+    }
+    memcpy(curve_esc_bits, pair_bits[11], sizeof(curve_esc_bits));
+    for (int cb = 5; cb <= 11; cb++)
+        for (int i = 0; i < 17 * 17; i++)
+            for (int j = 0; j < 4; j++)
+                curve_pair[cb][i][j] = fabsf(pair_tab[cb][i][j]);
+    for (int cb = 1; cb <= 4; cb++)
+        for (int i = 0; i < 81; i++) {
+            for (int j = 0; j < 4; j++)
+                curve_quad[cb][i][j] = fabsf(quad_tab[cb][i][j]);
+            curve_quad_bits[cb][i] = quad_bits[cb][i];
+        }
+}
+
+#define CURVE_SETUP                                                              \
+    const int q_idx   = POW_SF2_ZERO - sf + SCALE_ONE_POS - SCALE_DIV_512;       \
+    const float Q34   = ff_aac_pow34sf_tab[q_idx];                               \
+    const float IQ    = ff_aac_pow2sf_tab[POW_SF2_ZERO + sf - SCALE_ONE_POS + SCALE_DIV_512]; \
+    av_unused const float clipped = 165140.0f * IQ
+
+static int curve_c(const float *in, const float *scaled, int size, int sf, int cb, float maxval, float *dist)
+{
+    CURVE_SETUP;
+    const int sgn = cb < 3 || cb == 5 || cb == 6, dim = cb < 5 ? 4 : 2;
+    const int range = cb < 5 ? 3 : cb < 7 ? 9 : pair_range[cb], off = sgn ? curve_maxval[cb] : 0;
+    float sum[8] = { 0.0f }, t[4];
+    int bits = 0;
+
+    for (int i = 0; i < size; i += dim) {
+        const float *v;
+        int x = 0, l[4];
+        for (int j = 0; j < dim; j++) {
+            const float a = scaled[i + j] * Q34 + ROUND_STANDARD;
+            const int q = (int)FFMIN(a, (float)curve_maxval[cb]);
+            l[j] = FFMIN((int)FFMIN(a, 8191.0f), 8191);
+            x = x * range + (sgn && in[i + j] < 0 ? -q : q) + off;
+        }
+        v = cb < 5 ? curve_quad[cb][x] : curve_pair[cb][x];
+        bits += cb < 5 ? curve_quad_bits[cb][x] : (int)v[2];
+        for (int j = 0; j < dim; j++) {
+            const float ai = fabsf(in[i + j]);
+            float d = v[j] * IQ;
+            if (cb == 11 && l[j] >= 16) {
+                const int clip = ai >= clipped;
+                d = clip ? clipped : esc_pow43_tab[l[j]] * IQ;
+                bits += clip ? 21 : av_log2(l[j]) * 2 - 3;
+            }
+            d = ai - d;
+            sum[(i + j) & 7] += d * d;
+        }
+    }
+    for (int j = 0; j < 4; j++)
+        t[j] = sum[j] + sum[j + 4];
+    *dist = (t[0] + t[2]) + (t[1] + t[3]);
+    return bits;
+}
+
+static av_always_inline TGT_SSE float curve_hsum(__m128 s0, __m128 s1)
+{
+    s0 = _mm_add_ps(s0, s1);
+    s0 = _mm_add_ps(s0, _mm_movehl_ps(s0, s0));
+    return _mm_cvtss_f32(_mm_add_ss(s0, _mm_shuffle_ps(s0, s0, 1)));
+}
+
+/* four values of book 11, those of mask m escapes */
+static av_always_inline TGT_SSE
+__m128 curve_esc4(__m128 t, __m128 x, __m128 quantized, __m128 m, __m128 viq, __m128 vclip, __m128i *eb)
+{
+    const __m128i c = _mm_cvttps_epi32(_mm_min_ps(x, _mm_set1_ps(8191.0f)));
+    const __m128 clip = _mm_cmpge_ps(t, vclip);
+    const uint64_t lo = _mm_cvtsi128_si64(c), hi = _mm_extract_epi64(c, 1);
+    const __m128 pw = _mm_movelh_ps(_mm_unpacklo_ps(_mm_load_ss(esc_pow43_tab + (uint32_t)lo),
+                                                    _mm_load_ss(esc_pow43_tab + (lo >> 32))),
+                                    _mm_unpacklo_ps(_mm_load_ss(esc_pow43_tab + (uint32_t)hi),
+                                                    _mm_load_ss(esc_pow43_tab + (hi >> 32))));
+    /* av_log2(c) from the exponent: 2 * (e - 127) - 3 */
+    __m128i bits = _mm_sub_epi32(_mm_slli_epi32(_mm_srli_epi32(_mm_castps_si128(_mm_cvtepi32_ps(c)), 23), 1),
+                                 _mm_set1_epi32(257));
+    __m128 ev = _mm_mul_ps(pw, viq);
+
+    if (__builtin_expect(_mm_movemask_ps(_mm_and_ps(clip, m)), 0)) {
+        bits = _mm_blendv_epi8(bits, _mm_set1_epi32(21), _mm_castps_si128(clip));
+        ev   = _mm_blendv_ps(ev, vclip, clip);
+    }
+    *eb = _mm_add_epi32(*eb, _mm_and_si128(bits, _mm_castps_si128(m)));
+    return _mm_blendv_ps(quantized, ev, m);
+}
+
+static av_always_inline TGT_SSE
+int curve_pairs(const float *in, const float *scaled, int size, int sf, int cb, const int sgn,
+                const int esc, float *dist)
+{
+    CURVE_SETUP;
+    const int range = sgn ? 9 : pair_range[cb];
+    const char *tab = (const char *)curve_pair[cb];
+    const __m128 viq = _mm_set1_ps(IQ), vq = _mm_set1_ps(Q34), vr = _mm_set1_ps(ROUND_STANDARD);
+    const __m128 vm = _mm_set1_ps(curve_maxval[cb]), vclip = _mm_set1_ps(clipped);
+    const __m128 abs = _mm_castsi128_ps(_mm_set1_epi32(INT32_MIN));
+    const __m128i mul = _mm_set1_epi32((16 << 16) | (16 * range)), off = _mm_set1_epi16(4);
+    __m128 s0 = _mm_setzero_ps(), s1 = s0, nb = s0;
+    __m128i eb = _mm_setzero_si128();
+    int bits;
+
+    for (int i = 0; i < size; i += 8) {
+        const int half = size - i < 8;   /* multiples of four: the last group may be a half */
+        const __m128 i0 = _mm_loadu_ps(in + i);
+        const __m128 x0 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i), vq), vr);
+        __m128i l0 = _mm_cvttps_epi32(_mm_min_ps(x0, vm)), l1 = _mm_setzero_si128(), idx;
+        __m128 i1 = s0, x1 = s0, e0, e1, e2, e3, q0, q1, d;
+        uint64_t lo, hi;
+        if (sgn)
+            l0 = _mm_sign_epi32(l0, _mm_castps_si128(i0));
+        if (!half) {
+            i1 = _mm_loadu_ps(in + i + 4);
+            x1 = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i + 4), vq), vr);
+            l1 = _mm_cvttps_epi32(_mm_min_ps(x1, vm));
+            if (sgn)
+                l1 = _mm_sign_epi32(l1, _mm_castps_si128(i1));
+        }
+        idx = _mm_packs_epi32(l0, l1);
+        if (sgn)
+            idx = _mm_add_epi16(idx, off);
+        idx = _mm_madd_epi16(idx, mul);
+        lo = _mm_cvtsi128_si64(idx);
+        e0 = _mm_load_ps((const float *)(tab + (uint32_t)lo));
+        e1 = _mm_load_ps((const float *)(tab + (lo >> 32)));
+        q0 = _mm_mul_ps(_mm_movelh_ps(e0, e1), viq);
+        d  = _mm_andnot_ps(abs, i0);
+        if (esc) {
+            const __m128 m = _mm_cmpge_ps(x0, vm);
+            if (_mm_movemask_ps(m))
+                q0 = curve_esc4(d, x0, q0, m, viq, vclip, &eb);
+        }
+        d  = _mm_sub_ps(d, q0);
+        s0 = _mm_add_ps(s0, _mm_mul_ps(d, d));
+        e0 = _mm_add_ps(e0, e1);         /* the bits are in lane 2 */
+        if (half) {
+            nb = _mm_add_ps(nb, e0);
+            break;
+        }
+        hi = _mm_extract_epi64(idx, 1);
+        e2 = _mm_load_ps((const float *)(tab + (uint32_t)hi));
+        e3 = _mm_load_ps((const float *)(tab + (hi >> 32)));
+        q1 = _mm_mul_ps(_mm_movelh_ps(e2, e3), viq);
+        d  = _mm_andnot_ps(abs, i1);
+        if (esc) {
+            const __m128 m = _mm_cmpge_ps(x1, vm);
+            if (_mm_movemask_ps(m))
+                q1 = curve_esc4(d, x1, q1, m, viq, vclip, &eb);
+        }
+        d  = _mm_sub_ps(d, q1);
+        s1 = _mm_add_ps(s1, _mm_mul_ps(d, d));
+        nb = _mm_add_ps(nb, _mm_add_ps(e0, _mm_add_ps(e2, e3)));
+    }
+    bits = _mm_cvttss_si32(_mm_movehl_ps(nb, nb));
+    if (esc) {
+        eb = _mm_add_epi32(eb, _mm_unpackhi_epi64(eb, eb));
+        bits += _mm_cvtsi128_si32(_mm_add_epi32(eb, _mm_shuffle_epi32(eb, 1)));
+    }
+    *dist = curve_hsum(s0, s1);
+    return bits;
+}
+
+/* four levels' values, and their bits added to *b */
+static av_always_inline TGT_SSE __m128 curve_levels(__m128i l, __m128 *b)
+{
+    const uint64_t lo = _mm_cvtsi128_si64(l), hi = _mm_extract_epi64(l, 1);
+    const __m128 a = _mm_loadh_pi(_mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)curve_esc[(uint32_t)lo])),
+                                  (const __m64 *)curve_esc[lo >> 32]);
+    const __m128 c = _mm_loadh_pi(_mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)curve_esc[(uint32_t)hi])),
+                                  (const __m64 *)curve_esc[hi >> 32]);
+    *b = _mm_add_ps(*b, _mm_shuffle_ps(a, c, _MM_SHUFFLE(3, 1, 3, 1)));
+    return _mm_shuffle_ps(a, c, _MM_SHUFFLE(2, 0, 2, 0));
+}
+
+/* book 11, no level that clips: without a branch on the escapes */
+static av_always_inline TGT_SSE
+int curve_escs(const float *in, const float *scaled, int size, int sf, float *dist)
+{
+    CURVE_SETUP;
+    const __m128 viq = _mm_set1_ps(IQ), vq = _mm_set1_ps(Q34), vr = _mm_set1_ps(ROUND_STANDARD);
+    const __m128 abs = _mm_castsi128_ps(_mm_set1_epi32(INT32_MIN));
+    const __m128i mul = _mm_set1_epi32((1 << 16) | 17), m16 = _mm_set1_epi16(16);
+    __m128 s0 = _mm_setzero_ps(), s1 = s0, nb = s0;
+    int bits = 0, i = 0;
+
+    for (; i + 8 <= size; i += 8) {
+        const __m128i l0 = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i), vq), vr));
+        const __m128i l1 = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i + 4), vq), vr));
+        const __m128i ix = _mm_madd_epi16(_mm_min_epi16(_mm_packs_epi32(l0, l1), m16), mul);
+        const uint64_t lo = _mm_cvtsi128_si64(ix), hi = _mm_extract_epi64(ix, 1);
+        const __m128 d0 = _mm_sub_ps(_mm_andnot_ps(abs, _mm_loadu_ps(in + i)),
+                                     _mm_mul_ps(curve_levels(l0, &nb), viq));
+        const __m128 d1 = _mm_sub_ps(_mm_andnot_ps(abs, _mm_loadu_ps(in + i + 4)),
+                                     _mm_mul_ps(curve_levels(l1, &nb), viq));
+        s0 = _mm_add_ps(s0, _mm_mul_ps(d0, d0));
+        s1 = _mm_add_ps(s1, _mm_mul_ps(d1, d1));
+        bits += curve_esc_bits[(uint32_t)lo] + curve_esc_bits[lo >> 32]
+              + curve_esc_bits[(uint32_t)hi] + curve_esc_bits[hi >> 32];
+    }
+    if (i < size) {
+        const __m128i l0 = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i), vq), vr));
+        const uint64_t lo = _mm_cvtsi128_si64(_mm_madd_epi16(_mm_min_epi16(_mm_packs_epi32(l0, l0), m16), mul));
+        const __m128 d0 = _mm_sub_ps(_mm_andnot_ps(abs, _mm_loadu_ps(in + i)),
+                                     _mm_mul_ps(curve_levels(l0, &nb), viq));
+        s0 = _mm_add_ps(s0, _mm_mul_ps(d0, d0));
+        bits += curve_esc_bits[(uint32_t)lo] + curve_esc_bits[lo >> 32];
+    }
+    *dist = curve_hsum(s0, s1);
+    return bits + hsum_bits(nb);
+}
+
+static av_always_inline TGT_SSE
+int curve_quads(const float *in, const float *scaled, int size, int sf, int cb, const int sgn, float *dist)
+{
+    CURVE_SETUP;
+    const float (*tab)[4] = curve_quad[cb];
+    const int32_t *tb = curve_quad_bits[cb];
+    const __m128 viq = _mm_set1_ps(IQ), vq = _mm_set1_ps(Q34), vr = _mm_set1_ps(ROUND_STANDARD);
+    const __m128 vm = _mm_set1_ps(curve_maxval[cb]);
+    const __m128 abs = _mm_castsi128_ps(_mm_set1_epi32(INT32_MIN));
+    const __m128i off = _mm_set1_epi16(1), mul = _mm_setr_epi16(27, 9, 3, 1, 27, 9, 3, 1);
+    __m128 s0 = _mm_setzero_ps(), s1 = s0;
+    int bits = 0;
+
+    for (int i = 0; i < size; i += 8) {
+        const int half = size - i < 8;
+        const __m128 i0 = _mm_loadu_ps(in + i);
+        __m128i l0 = _mm_cvttps_epi32(_mm_min_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i), vq), vr), vm));
+        __m128i l1 = _mm_setzero_si128(), idx;
+        __m128 i1 = s0, d;
+        uint64_t x;
+        if (sgn)
+            l0 = _mm_sign_epi32(l0, _mm_castps_si128(i0));
+        if (!half) {
+            i1 = _mm_loadu_ps(in + i + 4);
+            l1 = _mm_cvttps_epi32(_mm_min_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i + 4), vq), vr), vm));
+            if (sgn)
+                l1 = _mm_sign_epi32(l1, _mm_castps_si128(i1));
+        }
+        idx = _mm_packs_epi32(l0, l1);
+        if (sgn)
+            idx = _mm_add_epi16(idx, off);
+        idx = _mm_madd_epi16(idx, mul);
+        x   = _mm_cvtsi128_si64(_mm_hadd_epi32(idx, idx));
+        d   = _mm_sub_ps(_mm_andnot_ps(abs, i0), _mm_mul_ps(_mm_load_ps(tab[(uint32_t)x]), viq));
+        s0  = _mm_add_ps(s0, _mm_mul_ps(d, d));
+        bits += tb[(uint32_t)x];
+        if (half)
+            break;
+        d   = _mm_sub_ps(_mm_andnot_ps(abs, i1), _mm_mul_ps(_mm_load_ps(tab[x >> 32]), viq));
+        s1  = _mm_add_ps(s1, _mm_mul_ps(d, d));
+        bits += tb[x >> 32];
+    }
+    *dist = curve_hsum(s0, s1);
+    return bits;
+}
+
+#define CURVE(NAME, TARGET)                                                      \
+static __attribute__((target(TARGET)))                                           \
+int NAME(const float *in, const float *scaled, int size, int sf, int cb, float maxval, float *dist) \
+{                                                                                \
+    if (cb == 11) {                                                              \
+        if (maxval * ff_aac_pow34sf_tab[POW_SF2_ZERO - sf + SCALE_ONE_POS - SCALE_DIV_512] < 8190.0f) \
+            return curve_escs(in, scaled, size, sf, dist);                       \
+        return curve_pairs(in, scaled, size, sf, 11, 0, 1, dist);                \
+    }                                                                            \
+    if (cb > 6)                                                                  \
+        return curve_pairs(in, scaled, size, sf, cb, 0, 0, dist);                \
+    if (cb > 4)                                                                  \
+        return curve_pairs(in, scaled, size, sf, cb, 1, 0, dist);                \
+    return cb > 2 ? curve_quads(in, scaled, size, sf, cb, 0, dist)               \
+                  : curve_quads(in, scaled, size, sf, cb, 1, dist);              \
+}
+CURVE(curve_sse4, "sse4.1")
+CURVE(curve_avx2, "avx2")   /* the same code, in three-operand forms */
+#endif /* ARCH_X86_64 */
+
+/* The bits of a band in every book from cbmin on, for the choice of the books
+ * (codebook_trellis_rate, patch 0111, 2026-12-12): quantized once, where each
+ * book did it again and counted alone. One line per pair (or four) of levels
+ * holds the bits of the books that share its index. Same bits as
+ * quantize_band_cost_bits, book by book, whose levels above a book's range are
+ * brought back to it. The book of escapes is only asked alone (cbmin 11): it
+ * goes through the curve's, or the cost. */
+ff_aac_book_bits_func ff_aac_book_bits_protoflix;
+
+#if ARCH_X86_64 && defined(__GNUC__)
+static DECLARE_ALIGNED(16, int16_t, book_pair)[17 * 17][8];  ///< books 7 to 11, 5 values
+static int32_t book_spair[81], book_uquad[81], book_squad[81]; ///< 5 | 6 << 16, 3 | 4 << 16, 1 | 2 << 16
+
+static av_cold void books_init(void)
+{
+    for (int i = 0; i < 17 * 17; i++)
+        for (int cb = 7; cb <= 11; cb++) {
+            const int r = pair_range[cb], q0 = FFMIN(i / 17, r - 1), q1 = FFMIN(i % 17, r - 1);
+            book_pair[i][cb - 7] = pair_tab[cb][q0 * r + q1][2];
+        }
+    for (int i = 0; i < 81; i++) {
+        /* books 1 and 2 hold -1..1 only: the same index, from 0..2 */
+        book_spair[i] = small_bits[5][i] | small_bits[6][i] << 16;
+        book_uquad[i] = (int)quad_bits[3][i] | (int)quad_bits[4][i] << 16;
+        book_squad[i] = small_bits[1][i] | small_bits[2][i] << 16;
+    }
+}
+
+static TGT_SSE void book_bits_sse4(const float *in, const float *scaled, int size, int sf,
+                                   int cbmin, int *bits)
+{
+    const __m128 vq = _mm_set1_ps(ff_aac_pow34sf_tab[POW_SF2_ZERO - sf + SCALE_ONE_POS - SCALE_DIV_512]);
+    const __m128 vr = _mm_set1_ps(ROUND_STANDARD), vm = _mm_set1_ps(16.0f);
+    const __m128i m17 = _mm_set1_epi32((1 << 16) | 17), m9 = _mm_set1_epi32((1 << 16) | 9);
+    const __m128i m3 = _mm_setr_epi16(27, 9, 3, 1, 27, 9, 3, 1);
+    __m128i sum = _mm_setzero_si128();
+    uint32_t sp = 0, uq = 0, sq = 0;
+
+    for (int i = 0; i < size; i += 4) {
+        const __m128i q = _mm_cvttps_epi32(_mm_min_ps(_mm_add_ps(_mm_mul_ps(_mm_loadu_ps(scaled + i), vq), vr), vm));
+        const __m128i p = _mm_packs_epi32(q, q);
+        uint64_t x = _mm_cvtsi128_si64(_mm_madd_epi16(p, m17));
+        sum = _mm_add_epi16(sum, _mm_load_si128((const __m128i *)book_pair[(uint32_t)x]));
+        sum = _mm_add_epi16(sum, _mm_load_si128((const __m128i *)book_pair[x >> 32]));
+        if (cbmin <= 6) {
+            const __m128i s = _mm_packs_epi32(_mm_castps_si128(_mm_loadu_ps(in + i)), _mm_setzero_si128());
+            __m128i v = _mm_sign_epi16(_mm_min_epi16(p, _mm_set1_epi16(4)),
+                                       _mm_or_si128(s, _mm_set1_epi16(1)));
+            x = _mm_cvtsi128_si64(_mm_madd_epi16(_mm_add_epi16(v, _mm_set1_epi16(4)), m9));
+            sp += book_spair[(uint32_t)x] + book_spair[x >> 32];
+            if (cbmin <= 4) {
+                x = _mm_cvtsi128_si64(_mm_madd_epi16(_mm_min_epi16(p, _mm_set1_epi16(2)), m3));
+                uq += book_uquad[(uint32_t)x + (uint32_t)(x >> 32)];
+                v = _mm_max_epi16(_mm_min_epi16(v, _mm_set1_epi16(1)), _mm_set1_epi16(-1));
+                x = _mm_cvtsi128_si64(_mm_madd_epi16(_mm_add_epi16(v, _mm_set1_epi16(1)), m3));
+                sq += book_squad[(uint32_t)x + (uint32_t)(x >> 32)];
+            }
+        }
+    }
+    bits[1] = sq & 0xffff;
+    bits[2] = sq >> 16;
+    bits[3] = uq & 0xffff;
+    bits[4] = uq >> 16;
+    bits[5] = sp & 0xffff;
+    bits[6] = sp >> 16;
+    bits[7]  = _mm_extract_epi16(sum, 0);
+    bits[8]  = _mm_extract_epi16(sum, 1);
+    bits[9]  = _mm_extract_epi16(sum, 2);
+    bits[10] = _mm_extract_epi16(sum, 3);
+    bits[11] = _mm_extract_epi16(sum, 4);
+}
+#endif
+
 av_cold void ff_aac_cost_init_protoflix(const float *esc_pow43)
 {
     if (small_init())
@@ -537,6 +919,21 @@ av_cold void ff_aac_cost_init_protoflix(const float *esc_pow43)
                 ff_aac_cost_small_protoflix = cost_small_tab_sse;
             }
 #endif
+        }
+    }
+#endif
+#if ARCH_X86_64 && defined(__GNUC__)
+    /* the curves: the C too, so that every x86-64 writes the same file */
+    if (ff_aac_cost_small_protoflix && pairs_init()) {
+        const int flags = av_get_cpu_flags();
+        esc_pow43_tab = esc_pow43;
+        tabs_init();
+        curve_init();
+        ff_aac_curve_protoflix = (flags & AV_CPU_FLAG_AVX2) ? curve_avx2 :
+                                 (flags & AV_CPU_FLAG_SSE4) ? curve_sse4 : curve_c;
+        if (flags & AV_CPU_FLAG_SSE4) {
+            books_init();
+            ff_aac_book_bits_protoflix = book_bits_sse4;
         }
     }
 #endif

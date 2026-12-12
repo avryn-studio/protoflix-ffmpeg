@@ -75,9 +75,9 @@ Sur les autres machines, la limite est ailleurs :
 Le cadre de FFmpeg ne coûte rien : aucune image n'est copiée entre décodeur, filtres et encodeur.
 
 ### Où nous sommes derrière
-- **Processeur seul**, 4K SDR (Heart) : 15 à 19 % derrière Jellyfin sur les 30 s. Nous encodons au triple du débit (CRF 15 plafonné contre CRF 23). C'est un choix de qualité, pas un défaut de vitesse : avec les réglages de Jellyfin, notre FFmpeg va plus vite que le sien.
+- **Processeur seul**, 4K SDR (Heart) : 15 à 19 % derrière Jellyfin sur les 30 s. Nous encodons au triple du débit (CRF 15 plafonné contre CRF 23). C'est un choix de qualité, pas un défaut de vitesse : avec les réglages de Jellyfin, notre FFmpeg va plus vite que le sien. **Réduit le 2026-12-12** : x264 plus léger à image égale ou meilleure, 25 → 8 % de retard sur le portable, 32 → 12 % sur le N100 (commandes rejouées à la main ; README, « Heart sur le processeur »).
 - **RTX** : 7 à 13 % derrière Jellyfin sur les 30 s. Jellyfin utilise `p1`, une réduction bilinéaire et des tons figés ; nous utilisons `p4`, Lanczos et le pic mesuré, plus la synchronisation D3.
-- **AAC** : il prend 1,4 fois le processeur de libfdk.
+- **AAC** : il prenait 1,4 fois le processeur de libfdk. Depuis `0111` (2026-12-12), 0,57 à 0,63 fois sur le N100.
 - **Tons** : deux scènes d'Interstellar sont à 31-35 dB face à libplacebo. `tonemap_vaapi` (UHD 750) est trop sombre, à 27-28 dB.
 
 ### Ce qui ne se refait pas
@@ -100,7 +100,7 @@ Voici ce qui est déjà essayé et écarté (le détail est dans le README). Le 
 | OpenCL sur AMD | — |
 | libplacebo Vulkan sur AMD | — |
 | Opus | Clients HLS fMP4 récents (section 4, SON-5) |
-| `aac_nmr_speed` 1-4 | — |
+| `aac_nmr_speed` 1-4 | **Rouvert et retenu** le 2026-12-12 : 4 par défaut (`0111`) |
 | Vectoriseur de GCC 12 | amd64 **jamais mesuré** (section 4, BUILD-1) |
 | `-async_depth 1` | — |
 | 0081 | — |
