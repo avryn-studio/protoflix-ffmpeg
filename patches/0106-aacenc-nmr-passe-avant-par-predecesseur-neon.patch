@@ -1,0 +1,152 @@
+avcodec/aacenc : passe avant du treillis par prédécesseur, en NEON
+
+La boucle de FWDROW (a4f2e429, x86) en quatre voies, avec deux changements
+pour les vrais treillis, de 11 à 17 candidats par bande : seuls les vecteurs
+qui portent un candidat sont calculés, et le chemin est relu par quatre
+prédécesseurs à la fois. Au pas de 1, sur de vrais treillis, 37 à 42 % de
+temps en moins que la version à huit candidats qu'elle remplace (ancien
+0106) ; l'encodeur entier, 5 à 9 % de processeur en moins sur un coeur du
+Pixel 6 Pro. Mêmes chemins, même sortie au bit près.
+
+--- a/libavcodec/aacenc_trellis_protoflix.c
++++ b/libavcodec/aacenc_trellis_protoflix.c
+@@ -308,6 +308,129 @@
+ TRELLIS(nmr_trellis_step_vec4, vf4, vi4, 4, 0, 1, 2, 3)
+ FWD(nmr_trellis_fwd_vec4, vf4, vi4, vb4, 4, MIN4, 0, 1, 2, 3)
+ 
++#if ARCH_AARCH64
++/* aarch64 (2026-12-12): FWDROW's loop over the predecessors, with two changes
++ * for real trellises (11 to 17 candidates a band). Only the vectors that hold
++ * a candidate are computed, one to four of them, instead of always sixteen
++ * lanes. And the path is walked back four predecessors at a time: each lane
++ * keeps its first cheapest, then the lowest op among the equal lanes, so still
++ * the first of equals. The three lanes past the last candidate are +inf. */
++static av_always_inline void row_block(vf4 *best, const float *dpp, const float *e,
++                                       int op0, int op1, const int nv)
++{
++    typedef float VFU __attribute__((vector_size(16), aligned(4), may_alias));
++    vf4 b0 = FLT_MAX - (vf4){ 0 }, b1 = b0, b2 = b0, b3 = b0;
++
++    for (int op = op0; op <= op1; op++) {
++        const vf4 d = dpp[op] - (vf4){ 0 };
++        const float *p = e - op;
++        b0 = MIN4(*(const VFU *)p + d, b0);
++        if (nv > 1) b1 = MIN4(*(const VFU *)(p +  4) + d, b1);
++        if (nv > 2) b2 = MIN4(*(const VFU *)(p +  8) + d, b2);
++        if (nv > 3) b3 = MIN4(*(const VFU *)(p + 12) + d, b3);
++    }
++    best[0] = b0; best[1] = b1; best[2] = b2; best[3] = b3;
++}
++
++static int nmr_trellis_fwd_neon(uint8_t *bp, const float *nd, const int *nb,
++                                const int *blo, const int *bnc, int step,
++                                const int *act, int nact, float lam,
++                                const float *lamsf, int mdiff)
++{
++    typedef float   VFU __attribute__((vector_size(16), aligned(4), may_alias));
++    typedef int32_t VIU __attribute__((vector_size(16), aligned(4), may_alias));
++    enum { NE = 2 * SCALE_MAX_DIFF + 1 + 2 * 16, STRIDE = NMR_NCAND + 4 };
++    DECLARE_ALIGNED(16, float, rows)[128][STRIDE];
++    float edges[ROW_STEPS][NE];
++    const vf4 lamv = lam - (vf4){ 0 };
++    const vf4 fmax = FLT_MAX - (vf4){ 0 }, inf = INFINITY - (vf4){ 0 };
++    const int shift = ff_ctz(step), last = 2 * mdiff;
++    int b = act[0], n_prev = bnc[b], beo = 0;
++    unsigned have = 0;
++    float bec = FLT_MAX, *dpp = rows[0];
++
++    if (step > ROW_STEPS || (step & (step - 1)) || mdiff > SCALE_MAX_DIFF)
++        return nmr_trellis_fwd_vec4(bp, nd, nb, blo, bnc, step, act, nact, lam, lamsf, mdiff);
++    for (int o0 = 0; o0 < n_prev; o0 += 4)
++        *(vf4 *)(dpp + o0) = *(const VFU *)(nd + b * NMR_NCAND + o0) +
++            lamv * __builtin_convertvector(*(const VIU *)(nb + b * NMR_NCAND + o0), vf4);
++    *(VFU *)(dpp + n_prev) = inf;
++
++    for (int k = 1; k < nact; k++) {
++        const int pb = b, n_cur = bnc[b = act[k]];
++        const int base = blo[b] - blo[pb];
++        const int dlo = (mdiff - base) >> shift, dhi = (mdiff + base) >> shift;
++        const int phase = (base + mdiff) & (step - 1);
++        const float *e0 = edges[phase] + 16 + dhi;
++        float *dp = rows[k];
++        if (!(have >> phase & 1)) {
++            float *e = edges[phase];
++            int n = 16;
++            for (int i = 0; i < 16; i++)
++                e[i] = INFINITY;
++            for (int i = phase; i <= last; i += step)
++                e[n++] = lamsf[i];
++            for (int i = 0; i < 16; i++)
++                e[n + i] = INFINITY;
++            have |= 1u << phase;
++        }
++        for (int o0 = 0; o0 < n_cur; o0 += 16) {
++            const int nv = FFMIN((n_cur - o0 + 3) >> 2, 4);
++            /* the op that some candidate of the block can reach */
++            const int op0 = FFMAX(o0 - dlo, 0);
++            const int op1 = FFMIN(o0 + 4 * nv - 1 + dhi, n_prev - 1);
++            vf4 best[4];
++            switch (nv) {
++            case 1:  row_block(best, dpp, e0 + o0, op0, op1, 1); break;
++            case 2:  row_block(best, dpp, e0 + o0, op0, op1, 2); break;
++            case 3:  row_block(best, dpp, e0 + o0, op0, op1, 3); break;
++            default: row_block(best, dpp, e0 + o0, op0, op1, 4); break;
++            }
++            for (int j = 0; j < nv; j++) {
++                const int o = o0 + j * 4;
++                const vf4 node = *(const VFU *)(nd + b * NMR_NCAND + o) +
++                    lamv * __builtin_convertvector(*(const VIU *)(nb + b * NMR_NCAND + o), vf4);
++                const vi4 found = best[j] < fmax;
++                *(vi4 *)(dp + o) = ((vi4)(node + best[j]) & found) | ((vi4)fmax & ~found);
++            }
++        }
++        *(VFU *)(dp + n_cur) = inf;
++        dpp = dp;
++        n_prev = n_cur;
++    }
++
++    for (int o = 0; o < n_prev; o++)
++        if (dpp[o] < bec) { bec = dpp[o]; beo = o; }
++    for (int k = nact - 1, o = beo; k > 0; k--) {
++        const int pb = act[k - 1], base = blo[act[k]] - blo[pb];
++        const int dlo = (mdiff - base) >> shift, dhi = (mdiff + base) >> shift;
++        const int op0 = FFMAX(o - dlo, 0), op1 = FFMIN(o + dhi, bnc[pb] - 1);
++        const float *prev = rows[k - 1];
++        const float *e = edges[(base + mdiff) & (step - 1)] + 16 + dhi + o - 3;
++        vf4 bestc = fmax;
++        vi4 besto = { 0 }, opv = op0 + (vi4){ 0, 1, 2, 3 };
++        int best = 0;
++        for (int op = op0; op <= op1; op += 4) {
++            const float32x4_t r = vrev64q_f32(vld1q_f32(e - op));
++            const vf4 c = *(const VFU *)(prev + op) + (vf4)vextq_f32(r, r, 2);
++            const vi4 m = c < bestc;
++            bestc = MIN4(c, bestc);
++            besto = (opv & m) | (besto & ~m);
++            opv += 4;
++        }
++        {
++            const float min = vminnmvq_f32((float32x4_t)bestc);
++            if (min < FLT_MAX) {
++                const vi4 eq = bestc == min;
++                best = vminvq_u32((uint32x4_t)(besto | ~eq));
++            }
++        }
++        o = bp[k * NMR_NCAND + o] = best;
++    }
++    return beo;
++}
++#endif
++
+ #if ARCH_X86
+ 
+ /* clang ignores GCC's target pragma: its own form gives the same functions. */
+@@ -338,6 +461,9 @@
+     s->nmr_trellis_step = nmr_trellis_step_vec4;
+     s->nmr_trellis_fwd  = nmr_trellis_fwd_vec4;
+ #endif
++#if ARCH_AARCH64 && defined(__GNUC__)
++    s->nmr_trellis_fwd  = nmr_trellis_fwd_neon;
++#endif
+ #if ARCH_X86 && defined(__GNUC__)
+     if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {
+         s->nmr_trellis_step = nmr_trellis_step_avx2;

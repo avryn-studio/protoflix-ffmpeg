@@ -1,0 +1,63 @@
+avfilter/scale_g2d : sortie dans le tas sans cache (output_cpu=0)
+
+Le G2D projette et rend son tampon de sortie à chaque image, et le noyau le
+nettoie puis l'invalide à chaque fois ; l'encodeur MFC refait nettoyer la même
+image. Rien de cela ne sert quand le processeur ne touche pas à l'image.
+
+Avec output_cpu=0, la sortie vient du tas dma-buf « system-uncached » (celui
+d'Android ; module tas-sans-cache de Pixel Server), sinon du tas « system »
+comme avant. L'image reste juste si le processeur la lit ou l'écrit quand
+même, en plus lent. Par défaut (1), rien ne change.
+
+--- a/libavfilter/vf_scale_g2d.c
++++ b/libavfilter/vf_scale_g2d.c
+@@ -46,6 +46,10 @@
+  * ordinaire pour la suite (hwupload, encodeur logiciel…), marquée par la
+  * donnée annexe AV_FRAME_DATA_PIXELSERVER_DMABUF : les encodeurs v4l2m2m
+  * l'importent alors sans copie (file OUTPUT en DMABUF).
++ * Avec output_cpu=0 (seul un encodeur matériel lit la sortie), elle vient du
++ * tas « system-uncached » s'il existe : ni le G2D ni l'encodeur n'ont alors
++ * de caches à nettoyer ou à invalider. L'image reste juste au processeur,
++ * mais lente à lire.
+  *
+  * Le G2D n'a pas de chemin YCbCr -> YCbCr direct : il passe par du RVB avec
+  * la matrice de l'image (601/709/2020, plage limitée ou pleine), sans
+@@ -767,12 +771,13 @@
+     int dither;
+     int input;
+     int fallback;
++    int output_cpu;         ///< la sortie est lue ou modifiée au processeur
+     int tonemap;            ///< TONS_*
+     double peak;            ///< crête imposée (cd/m²), 0 : métadonnées
+     double desat;           ///< désaturation de la sortie (0..1) en mappage de tons
+ 
+     int g2d;                ///< /dev/g2d, ou -1
+-    int tas;                ///< /dev/dma_heap/system, ou -1
++    int tas;                ///< /dev/dma_heap/system ou system-uncached, ou -1
+     int logiciel;           ///< passé à swscale pour de bon
+     int copie_forcee;       ///< le G2D a refusé l'image sans copie : copier
+     AVBufferPool *pool_sortie, *pool_entree;
+@@ -827,7 +832,13 @@
+         s->logiciel = 1;
+         return 0;
+     }
+-    s->tas = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
++    if (!s->output_cpu) {
++        s->tas = open("/dev/dma_heap/system-uncached", O_RDWR | O_CLOEXEC);
++        av_log(ctx, AV_LOG_VERBOSE, "/dev/dma_heap/system-uncached : %s\n",
++               s->tas >= 0 ? "sortie sans cache" : av_err2str(AVERROR(errno)));
++    }
++    if (s->tas < 0)
++        s->tas = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+     if (s->tas < 0)
+         av_log(ctx, AV_LOG_VERBOSE, "/dev/dma_heap/system : %s ; sortie en mémoire ordinaire\n",
+                av_err2str(AVERROR(errno)));
+@@ -1571,6 +1582,8 @@
+         { "copy",    "copie dans un dma-buf",              0, AV_OPT_TYPE_CONST, { .i64 = ENTREE_COPIE },   0, 0, FLAGS, .unit = "input" },
+     { "fallback", "swscale si le G2D est absent ou échoue (sans mappage de tons)", OFFSET(fallback),
+       AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
++    { "output_cpu", "la sortie est lue ou modifiée au processeur (0 : seul un encodeur matériel la lit)",
++      OFFSET(output_cpu), AV_OPT_TYPE_BOOL, { .i64 = 1 }, 0, 1, FLAGS },
+     { "tonemap", "HDR10 (PQ) -> SDR BT.709 par le bloc HDR du G2D", OFFSET(tonemap), AV_OPT_TYPE_INT,
+       { .i64 = TONS_AUCUN }, TONS_AUCUN, TONS_ECRETAGE, FLAGS, .unit = "tonemap" },
+         { "none",    "pas de mappage (couleurs inchangées)", 0, AV_OPT_TYPE_CONST, { .i64 = TONS_AUCUN },    0, 0, FLAGS, .unit = "tonemap" },

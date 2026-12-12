@@ -18,8 +18,8 @@
 + * ff_quantize_and_encode_band_cost (aacenc_cost_protoflix.c). Unsigned pair
 + * books (7 to 11) in x86 vectors; books 1 to 6 without the energy's chain.
 + * NULL where there are none. */
-+typedef float (*ff_aac_cost_pairs_func)(const float *in, const int *qcoefs, int size,
-+                                        int esc, int cb, float Q, float IQ, float clipped,
++typedef float (*ff_aac_cost_pairs_func)(const float *in, const float *scaled, const int *qcoefs, int size,
++                                        int esc, int cb, float Q, float Q34, float IQ, float clipped,
 +                                        float rounding, float lambda, float uplim, int *bits);
 +typedef float (*ff_aac_cost_small_func)(const float *in, const int *qcoefs, int size, int cb,
 +                                        float IQ, float lambda, float uplim, int *bits);
@@ -55,7 +55,7 @@
  #endif
 +        /* (0034) pairs, no energy asked (the curves): in x86 vectors */
 +        if (BT_PAIR && !energy && ff_aac_cost_pairs_protoflix)
-+            return ff_aac_cost_pairs_protoflix(in, qcoefs, size, BT_ESC, cb, Q, IQ, CLIPPED_ESCAPE,
++            return ff_aac_cost_pairs_protoflix(in, scaled, qcoefs, size, BT_ESC, cb, Q, Q34, IQ, CLIPPED_ESCAPE,
 +                                               ROUNDING, lambda, uplim, bits);
          const int range = aac_cb_range[cb];
          const uint8_t *sbits = ff_aac_spectral_bits[cb-1];

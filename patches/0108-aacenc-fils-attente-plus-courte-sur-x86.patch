@@ -1,0 +1,24 @@
+avcodec/aacenc : les fils attendent 3 µs et non 15 sur x86
+
+Entre deux séries de tâches d'une trame, un fil d'aide tourne avant de
+dormir (0028). Quinze microsecondes, choisies sur le Pixel 6, coûtaient au
+N100 un cinquième du processeur des fils automatiques, pour 2 % de durée.
+Quel fil calcule ne change rien au résultat : même sortie au bit près.
+
+--- a/libavcodec/aacenc.c
++++ b/libavcodec/aacenc.c
+@@ -580,7 +580,14 @@
+ #if HAVE_THREADS
+ 
+ #define AAC_POOL_MAX     16
++#if ARCH_X86
++/* (0108, 2026-12-12) 3 us on x86: on the N100, 30 s of 5.1 at 640 kb/s takes
++ * 0.87 s instead of 0.85, and 1.94 s of processor time instead of 2.42. The
++ * 15 us were chosen on the Pixel 6. */
++#define AAC_POOL_SPIN_US 3
++#else
+ #define AAC_POOL_SPIN_US 15
++#endif
+ 
+ #if ARCH_X86 && defined(__GNUC__)
+ #define AAC_POOL_PAUSE() __builtin_ia32_pause()
