@@ -67,7 +67,7 @@ ass subtitles scale zscale crop pad transpose hflip vflip rotate overlay yadif b
 tonemap lut3d tonemap_protoflix scale_g2d \
 hwupload hwdownload hwmap overlay_cuda overlay_vaapi overlay_vulkan scale_vaapi procamp_vaapi tonemap_vaapi deinterlace_vaapi scale_cuda tonemap_protoflix_cuda \
 scale_vulkan tonemap_protoflix_vulkan \
-aresample alimiter volume pan amix silencedetect astats \
+aresample alimiter volume pan amix silencedetect astats ebur128 \
 showinfo signalstats metadata ametadata psnr ssim vstack hstack extractplanes lut \
 testsrc2 color sine aevalsrc anullsrc concat"
 
@@ -91,4 +91,18 @@ ff_components() {
 	for n in $FF_FILTERS; do printf -- ' --enable-filter=%s' "$n"; done
 	for n in $FF_PROTOCOLS; do printf -- ' --enable-protocol=%s' "$n"; done
 	set +f
+}
+
+# ff_check_filters <config.mak> [names not expected here]: every filter of
+# FF_FILTERS is really in the build. configure drops one whose library or
+# system is missing without a word, and the server would only find out when
+# it asks for it. That the list holds what the server asks for is checked by
+# the server's TestEngineFilters.
+ff_check_filters() {
+	_missing=""
+	for n in $FF_FILTERS; do
+		case " ${2:-} " in *" $n "*) continue ;; esac
+		grep -q "^CONFIG_$(printf %s "$n" | tr 'a-z' 'A-Z')_FILTER=yes" "$1" || _missing="$_missing $n"
+	done
+	[ -z "$_missing" ] || { echo "filtres non activés :$_missing" >&2; return 1; }
 }

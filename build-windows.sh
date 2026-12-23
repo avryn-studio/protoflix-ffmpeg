@@ -179,6 +179,7 @@ FF_ENCODERS="$FF_ENCODERS hevc_amf"
 # because they are unknown: only an unknown name stops the build.
 if grep -iE "unknown option" configure.log >&2; then exit 1; fi
 if grep -iE "did not match anything" configure.log | grep -vE "v4l2m2m|vaapi|qsv|g2d|bigocean" >&2; then exit 1; fi
+ff_check_filters ffbuild/config.mak "scale_g2d overlay_vaapi scale_vaapi procamp_vaapi tonemap_vaapi deinterlace_vaapi" || exit 1
 for c in TONEMAP_PROTOFLIX_FILTER HTTPS_PROTOCOL PNG_DECODER H264_NVENC_ENCODER HEVC_NVENC_ENCODER H264_NVENC11_ENCODER HEVC_NVENC11_ENCODER SCALE_CUDA_FILTER \
 	TONEMAP_PROTOFLIX_CUDA_FILTER OVERLAY_CUDA_FILTER SUBTITLES_FILTER HEVC_NVDEC_HWACCEL HEVC_D3D11VA_HWACCEL HEVC_D3D12VA_HWACCEL H264_AMF_ENCODER HEVC_AMF_ENCODER \
 	HEVC_VULKAN_HWACCEL SCALE_VULKAN_FILTER TONEMAP_PROTOFLIX_VULKAN_FILTER LIBX264_ENCODER LIBDAV1D_DECODER; do

@@ -319,6 +319,7 @@ done
 	{ tail -5 configure.log >&2; tail -25 ffbuild/config.log >&2; exit 1; }
 # A component name that matches nothing is a mistake in components.sh.
 if grep -iE "did not match anything|unknown option" configure.log >&2; then exit 1; fi
+ff_check_filters ffbuild/config.mak || exit 1
 grep -q "^CONFIG_TONEMAP_PROTOFLIX_FILTER=yes" ffbuild/config.mak || { echo "tonemap_protoflix non activé" >&2; exit 1; }
 # The Pixel 6's blocks (patches 0003-0014, from Pixel Server): built on every
 # Linux, used only where the hardware is.
