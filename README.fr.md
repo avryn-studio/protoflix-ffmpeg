@@ -10292,3 +10292,27 @@ En 720p à 2 Mb/s, quatre scènes perdent 0,04 à 0,13 VMAF en moyenne. CAMBI mo
 | Plex | 0,07 s | 0,03 s | 1 259 Mo/s | 0,7 s | 23 Mo |
 
 Plex fait jeu égal avec ProtoFlix, avec un peu plus de débit et moins de mémoire. Aucun réseau réel n'est en jeu : tous dépassent de loin ce que demande un film, et le coût du processeur par Go est l'écart utile.
+
+## FFmpeg isolé sous Windows : coût du conteneur (portable, 2026-12-22)
+
+Mesures pour l'ADR 0075. **Conditions** : portable de développement (Acer, i5-12450H, RTX 4060 Laptop, pilote 621.47), Windows 11 Famille 26300, session ouverte sans droits d'administrateur, machine occupée par d'autres sessions. Notre FFmpeg 9.1 pour Windows. `ffmpeg -version`, 30 démarrages par cas, alternés, le premier écarté, deux passes (`TestLauncherCost`). Programmes construits comme pour une version (`-trimpath -s -w`).
+
+| Démarrage | Médiane, passes 1 et 2 | Du plus court au plus long |
+|---|---|---|
+| Sans conteneur | 17,5 et 16,4 ms | 13,9 à 38,3 |
+| Par `protoflix-engine.exe` | 38,1 et 37,0 ms | 30,4 à 67,3 |
+| Par `protoflix.exe` (sans le petit lanceur) | 71,0 et 62,5 ms | 55,7 à 112,6 |
+
+Soit environ 21 ms de plus par moteur avec le petit lanceur, 46 à 54 ms sans lui.
+
+**Réserve confinée** (`TestConfinedReserveOnARealCard`, NVENC sur la RTX 4060, correctif 0102) : le film remplace un fichier vide dans le moteur déjà lancé, et cinq conversions courtes de suite finissent en 198 à 347 ms après l'ordre (une passe). Aucune comparaison avec une réserve non confinée n'a été faite.
+
+**Non mesuré** : le service sous `NT SERVICE\ProtoFlix` (session 0), une carte AMD ou Intel, Windows 10.
+
+## Paquets de la 1.5.0 : contrôles avant publication (2026-12-23)
+
+Clé FFmpeg `cee1dcf03eb5d8b2`, commit `5c72dfd9`, paquets définitifs.
+
+- **PC, RTX 4060** (Acer i5-12450H, Docker Desktop, Debian 13, paquet `.deb` amd64 installé, 14 h 51 à 14 h 59) : `TestNvidiaChainOnARealCard` réussit ses sept conversions d'un HEVC Main 10 HDR10 1080p en 720p (sur la carte, tons par la table ou par notre filtre CUDA, décodage par le processeur, sortie HEVC). Environ 45 s par conversion de 8 s : ce n'est pas une mesure de vitesse, le PC était à 100 % d'autres travaux et le pilote se charge depuis Windows à chaque programme.
+- **Pixel 6**, paquet `.deb` arm64 : volume d'un FLAC mesuré en 1,2 s (`ebur128`, priorité 19). La tâche du serveur a mesuré 8 titres en une minute, aucun échec (de -9,3 à -6,7 LUFS) ; jusqu'à la 1.4.2, tous échouaient, le filtre manquait.
+- **Debian 13 neuve, amd64** : le `.deb` s'installe, le serveur est prêt, sert l'interface et les deux applications, sans erreur au journal. L'image Docker amd64 démarre et se déclare en bonne santé.
